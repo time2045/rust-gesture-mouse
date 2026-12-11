@@ -1,9 +1,10 @@
-use crate::camera::Webcam;
+use crate::camera::{list_cameras, CameraDeviceInfo, Webcam};
 use crate::config::{AppConfig, CursorConfig};
 use crate::detector::{HandDetection, HandDetector};
 use crate::downloader::{download_missing_models, models_ready, DownloadProgress};
 use crate::gesture::{GestureKind, GestureProcessor, MouseAction};
 use crate::mouse::MouseController;
+use crate::system_ui::{generate_app_icon_rgba, GlobalPauseHotkey, SystemTray, TrayAction};
 use anyhow::Result;
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, TextureHandle,
@@ -105,11 +106,18 @@ impl SharedState {
 }
 
 pub fn run_gui(cfg: AppConfig, config_path: PathBuf, initial_dry_run: bool) -> Result<()> {
+    let icon_data = egui::IconData {
+        rgba: generate_app_icon_rgba(64),
+        width: 64,
+        height: 64,
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rust Gesture Mouse")
             .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([880.0, 600.0]),
+            .with_min_inner_size([880.0, 600.0])
+            .with_icon(Arc::new(icon_data)),
         ..Default::default()
     };
 
@@ -123,6 +131,7 @@ pub fn run_gui(cfg: AppConfig, config_path: PathBuf, initial_dry_run: bool) -> R
                 cfg,
                 config_path,
                 initial_dry_run,
+                cc.egui_ctx.clone(),
             )))
         }),
     )
@@ -228,16 +237,22 @@ struct GestureMouseApp {
     dry_run: bool,
     show_video: bool,
     show_log_drawer: bool,
+    minimize_to_tray: bool,
+    allow_close: bool,
+    cameras: Vec<CameraDeviceInfo>,
     shared: Arc<Mutex<SharedState>>,
     stop_flag: Arc<AtomicBool>,
+    app_alive: Arc<AtomicBool>,
     worker_handle: Option<JoinHandle<()>>,
     video_texture: Option<TextureHandle>,
     last_uploaded_seq: u64,
     auto_started: bool,
+    hotkey: Option<GlobalPauseHotkey>,
+    tray: Option<SystemTray>,
 }
 
 impl GestureMouseApp {
-    fn new(cfg: AppConfig, config_path: PathBuf, dry_run: bool) -> Self {
+    fn new(cfg: AppConfig, config_path: PathBuf, dry_run: bool, ctx: egui::Context) -> Self {
         let params = RuntimeParams {
             flip_horizontal: cfg.camera.flip_horizontal,
             dry_run,
@@ -256,10 +271,45 @@ impl GestureMouseApp {
             download_state: DownloadState::Idle,
         };
 
+        let cameras = list_cameras();
+        init_state.push_log(format!("已检测到 {} 个摄像头设备。", cameras.len()));
+
+        let hotkey = match GlobalPauseHotkey::register() {
+            Ok(hk) => {
+                init_state.push_log("全局快捷键已注册：随时按 Ctrl+Alt+P 暂停/恢复鼠标接管。");
+                Some(hk)
+            }
+            Err(err) => {
+                init_state.push_log(format!("[提示] {err}"));
+                None
+            }
+        };
+
+        let tray = match SystemTray::new() {
+            Ok(t) => {
+                init_state.push_log("系统托盘已就绪：点击关闭可最小化到托盘静默运行。");
+                Some(t)
+            }
+            Err(_) => None,
+        };
+
         if models_ready(&cfg.models) {
             init_state.push_log("已检测到本地 ONNX 模型，正在自动启动摄像头识别...");
         } else {
             init_state.push_log("未检测到 ONNX 模型，请点击界面按钮一键下载（支持国内镜像）。");
+        }
+
+        let app_alive = Arc::new(AtomicBool::new(true));
+        // 即使窗口最小化到系统托盘不可见时，也保持每 100ms 轻轻唤醒一次事件循环处理热键与托盘菜单
+        {
+            let alive = Arc::clone(&app_alive);
+            let ctx_bg = ctx.clone();
+            thread::spawn(move || {
+                while alive.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(100));
+                    ctx_bg.request_repaint();
+                }
+            });
         }
 
         Self {
@@ -268,12 +318,18 @@ impl GestureMouseApp {
             dry_run,
             show_video: true,
             show_log_drawer: false,
+            minimize_to_tray: tray.is_some(),
+            allow_close: false,
+            cameras,
             shared: Arc::new(Mutex::new(init_state)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            app_alive,
             worker_handle: None,
             video_texture: None,
             last_uploaded_seq: 0,
             auto_started: false,
+            hotkey,
+            tray,
         }
     }
 
@@ -404,6 +460,7 @@ impl GestureMouseApp {
 
 impl Drop for GestureMouseApp {
     fn drop(&mut self) {
+        self.app_alive.store(false, Ordering::SeqCst);
         self.stop_worker();
     }
 }
@@ -411,6 +468,54 @@ impl Drop for GestureMouseApp {
 impl eframe::App for GestureMouseApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.reap_finished_worker();
+
+        // 响应全局快捷键 Ctrl+Alt+P（暂停/恢复接管）
+        if let Some(hk) = &self.hotkey {
+            if hk.poll_toggled() {
+                if let Ok(mut s) = self.shared.lock() {
+                    let cur_paused = s.latest.as_ref().map(|l| l.paused).unwrap_or(false);
+                    s.pause_override = Some(!cur_paused);
+                }
+            }
+        }
+
+        // 响应系统托盘事件（显示窗口 / 暂停恢复 / 退出）
+        let mut tray_actions = Vec::new();
+        if let Some(tray) = &self.tray {
+            while let Some(action) = tray.poll_event() {
+                tray_actions.push(action);
+            }
+        }
+        for action in tray_actions {
+            match action {
+                TrayAction::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::TogglePause => {
+                    if let Ok(mut s) = self.shared.lock() {
+                        let cur_paused = s.latest.as_ref().map(|l| l.paused).unwrap_or(false);
+                        s.pause_override = Some(!cur_paused);
+                    }
+                }
+                TrayAction::Quit => {
+                    self.allow_close = true;
+                    self.stop_worker();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // 拦截窗口关闭按钮：若启用了托盘最小化，则隐藏到托盘继续运行
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.tray.is_some() && self.minimize_to_tray && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                if let Ok(mut s) = self.shared.lock() {
+                    s.push_log("已最小化到系统托盘后台运行（双击托盘图标可重新打开）。");
+                }
+            }
+        }
 
         // 首次进入且模型齐全时自动启动
         if !self.auto_started {
@@ -647,18 +752,31 @@ impl eframe::App for GestureMouseApp {
                         ui.add_space(6.0);
                         let mut changed = false;
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("摄像头设备").color(TEXT_MUTED));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add_enabled(
-                                        !worker_running,
-                                        egui::DragValue::new(&mut self.cfg.camera.index)
-                                            .range(0..=8)
-                                            .prefix("#"),
-                                    );
-                                },
-                            );
+                            ui.label(RichText::new("摄像头").color(TEXT_MUTED));
+                            let current_cam_name = self
+                                .cameras
+                                .iter()
+                                .find(|c| c.index == self.cfg.camera.index)
+                                .map(|c| c.name.clone())
+                                .unwrap_or_else(|| "默认摄像头".to_string());
+
+                            ui.add_enabled_ui(!worker_running, |ui| {
+                                egui::ComboBox::from_id_salt("camera_selector")
+                                    .width(168.0)
+                                    .selected_text(current_cam_name)
+                                    .show_ui(ui, |ui| {
+                                        for cam in &self.cameras {
+                                            ui.selectable_value(
+                                                &mut self.cfg.camera.index,
+                                                cam.index,
+                                                format!("#{} {}", cam.index, cam.name),
+                                            );
+                                        }
+                                    });
+                                if ui.small_button("刷新").clicked() {
+                                    self.cameras = list_cameras();
+                                }
+                            });
                         });
                         changed |= ui
                             .checkbox(&mut self.cfg.camera.flip_horizontal, "水平镜像画面")
@@ -669,6 +787,9 @@ impl eframe::App for GestureMouseApp {
                         changed |= ui
                             .checkbox(&mut self.show_video, "渲染实时摄像头画面")
                             .changed();
+                        if self.tray.is_some() {
+                            ui.checkbox(&mut self.minimize_to_tray, "关闭窗口时最小化到系统托盘");
+                        }
                         if changed {
                             self.sync_params_to_shared();
                         }
@@ -764,6 +885,7 @@ impl eframe::App for GestureMouseApp {
                             ("拇指+中指捏合", "鼠标右键单击", ACCENT_CYAN),
                             ("食指+中指并拢", "上下滚动滚轮", ACCENT_CYAN),
                             ("五指张开 1.5s", "暂停 / 恢复接管", ACCENT_AMBER),
+                            ("Ctrl + Alt + P", "全局快捷暂停/恢复", ACCENT_AMBER),
                         ];
                         for (gesture_name, desc, color) in items {
                             ui.horizontal(|ui| {

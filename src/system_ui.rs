@@ -1,0 +1,199 @@
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+
+/// 生成现代圆角深色底 + 翡翠绿准星/光点图标（RGBA8），零外部图片依赖
+pub fn generate_app_icon_rgba(size: u32) -> Vec<u8> {
+    let s = size as f32;
+    let half = s * 0.5;
+    let corner_r = s * 0.24;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+
+            // 圆角矩形 SDF
+            let qx = (fx - half).abs() - (half - corner_r - 1.0);
+            let qy = (fy - half).abs() - (half - corner_r - 1.0);
+            let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner_r;
+            if sdf > 0.5 {
+                continue;
+            }
+            let alpha = (0.5 - sdf).clamp(0.0, 1.0);
+
+            // 深空蓝灰背景
+            let mut r = 20.0_f32;
+            let mut g = 25.0_f32;
+            let mut b = 38.0_f32;
+
+            // 细微边框高亮
+            if sdf > -1.4 {
+                r = 48.0;
+                g = 62.0;
+                b = 88.0;
+            }
+
+            // 中心翡翠绿光环 + 准星光点
+            let dist = (fx - half).hypot(fy - half);
+            let ring_r = s * 0.27;
+            if (dist - ring_r).abs() < s * 0.055 {
+                r = 16.0;
+                g = 185.0;
+                b = 129.0;
+            } else if dist < s * 0.11 {
+                r = 56.0;
+                g = 235.0;
+                b = 175.0;
+            } else if dist < s * 0.22 {
+                // 柔和内光晕
+                let glow = (1.0 - dist / (s * 0.22)) * 0.35;
+                r += 16.0 * glow;
+                g += 185.0 * glow;
+                b += 129.0 * glow;
+            }
+
+            let idx = ((y * size + x) * 4) as usize;
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = (alpha * 255.0) as u8;
+        }
+    }
+
+    rgba
+}
+
+/// 全局快捷键管理器：Ctrl + Alt + P 一键暂停 / 恢复手势接管
+pub struct GlobalPauseHotkey {
+    _manager: GlobalHotKeyManager,
+    hotkey_id: u32,
+}
+
+impl GlobalPauseHotkey {
+    pub fn register() -> Result<Self, String> {
+        let manager =
+            GlobalHotKeyManager::new().map_err(|e| format!("初始化全局快捷键失败: {e}"))?;
+        let hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP);
+        let hotkey_id = hotkey.id();
+        manager
+            .register(hotkey)
+            .map_err(|e| format!("注册 Ctrl+Alt+P 失败: {e}"))?;
+        Ok(Self {
+            _manager: manager,
+            hotkey_id,
+        })
+    }
+
+    /// 非阻塞检查是否刚刚按下 Ctrl+Alt+P
+    pub fn poll_toggled(&self) -> bool {
+        let mut triggered = false;
+        while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
+            if ev.id == self.hotkey_id && ev.state == HotKeyState::Pressed {
+                triggered = true;
+            }
+        }
+        triggered
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    ShowWindow,
+    TogglePause,
+    Quit,
+}
+
+#[cfg(target_os = "windows")]
+mod tray_impl {
+    use super::{generate_app_icon_rgba, TrayAction};
+    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+    use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+    pub struct SystemTray {
+        _tray: TrayIcon,
+        show_id: MenuId,
+        pause_id: MenuId,
+        quit_id: MenuId,
+    }
+
+    impl SystemTray {
+        pub fn new() -> Result<Self, String> {
+            let menu = Menu::new();
+            let show_item = MenuItem::new("显示主窗口", true, None);
+            let pause_item = MenuItem::new("暂停 / 恢复鼠标接管 (Ctrl+Alt+P)", true, None);
+            let quit_item = MenuItem::new("退出 Rust Gesture Mouse", true, None);
+
+            let show_id = show_item.id().clone();
+            let pause_id = pause_item.id().clone();
+            let quit_id = quit_item.id().clone();
+
+            menu.append(&show_item)
+                .and_then(|_| menu.append(&pause_item))
+                .and_then(|_| menu.append(&quit_item))
+                .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
+
+            let icon_rgba = generate_app_icon_rgba(32);
+            let icon =
+                Icon::from_rgba(icon_rgba, 32, 32).map_err(|e| format!("生成托盘图标失败: {e}"))?;
+
+            let tray = TrayIconBuilder::new()
+                .with_tooltip("Rust Gesture Mouse — 摄像头手势虚拟鼠标")
+                .with_icon(icon)
+                .with_menu(Box::new(menu))
+                .build()
+                .map_err(|e| format!("创建系统托盘失败: {e}"))?;
+
+            Ok(Self {
+                _tray: tray,
+                show_id,
+                pause_id,
+                quit_id,
+            })
+        }
+
+        pub fn poll_event(&self) -> Option<TrayAction> {
+            if let Ok(ev) = MenuEvent::receiver().try_recv() {
+                if ev.id == self.show_id {
+                    return Some(TrayAction::ShowWindow);
+                } else if ev.id == self.pause_id {
+                    return Some(TrayAction::TogglePause);
+                } else if ev.id == self.quit_id {
+                    return Some(TrayAction::Quit);
+                }
+            }
+
+            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                if matches!(
+                    ev,
+                    TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    }
+                ) {
+                    return Some(TrayAction::ShowWindow);
+                }
+            }
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod tray_impl {
+    use super::TrayAction;
+
+    pub struct SystemTray;
+
+    impl SystemTray {
+        pub fn new() -> Result<Self, String> {
+            Err("当前平台暂未启用托盘最小化".to_string())
+        }
+
+        pub fn poll_event(&self) -> Option<TrayAction> {
+            None
+        }
+    }
+}
+
+pub use tray_impl::SystemTray;

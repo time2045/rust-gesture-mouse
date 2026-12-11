@@ -7,6 +7,7 @@ mod downloader;
 mod gesture;
 mod gui;
 mod mouse;
+mod system_ui;
 
 use crate::camera::Webcam;
 use crate::config::AppConfig;

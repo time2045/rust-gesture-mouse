@@ -3,9 +3,45 @@ use anyhow::{anyhow, Context, Result};
 use image::{imageops, RgbImage};
 use nokhwa::pixel_format::RgbFormat;
 use nokhwa::utils::{
-    CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
+    ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
+    Resolution,
 };
 use nokhwa::Camera;
+
+#[derive(Debug, Clone)]
+pub struct CameraDeviceInfo {
+    pub index: u32,
+    pub name: String,
+}
+
+/// 枚举系统中可用的摄像头设备名称与索引
+pub fn list_cameras() -> Vec<CameraDeviceInfo> {
+    let mut devices = Vec::new();
+    if let Ok(list) = nokhwa::query(ApiBackend::Auto) {
+        for (fallback_idx, info) in list.into_iter().enumerate() {
+            let idx = match info.index() {
+                CameraIndex::Index(i) => *i,
+                CameraIndex::String(_) => fallback_idx as u32,
+            };
+            let name = info.human_name();
+            devices.push(CameraDeviceInfo {
+                index: idx,
+                name: if name.trim().is_empty() {
+                    format!("Camera #{idx}")
+                } else {
+                    name
+                },
+            });
+        }
+    }
+    if devices.is_empty() {
+        devices.push(CameraDeviceInfo {
+            index: 0,
+            name: "默认摄像头 (#0)".to_string(),
+        });
+    }
+    devices
+}
 
 pub struct Webcam {
     camera: Camera,
