@@ -53,23 +53,48 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let mut cfg = AppConfig::load(&cli.config)?;
+    let config_path = resolve_resource_path(&cli.config);
+    let mut cfg = AppConfig::load(&config_path)?;
 
     if let Some(cam_idx) = cli.camera {
         cfg.camera.index = cam_idx;
     }
     if let Some(palm_path) = cli.palm_model {
         cfg.models.palm_detection = palm_path.to_string_lossy().into_owned();
+    } else {
+        cfg.models.palm_detection = resolve_resource_path(std::path::Path::new(&cfg.models.palm_detection))
+            .to_string_lossy()
+            .into_owned();
     }
     if let Some(landmark_path) = cli.landmark_model {
         cfg.models.hand_landmark = landmark_path.to_string_lossy().into_owned();
+    } else {
+        cfg.models.hand_landmark = resolve_resource_path(std::path::Path::new(&cfg.models.hand_landmark))
+            .to_string_lossy()
+            .into_owned();
     }
 
     if cli.headless {
         run_headless(cfg, cli.dry_run)
     } else {
-        gui::run_gui(cfg, cli.config, cli.dry_run)
+        gui::run_gui(cfg, config_path, cli.dry_run)
     }
+}
+
+/// 若相对路径在当前工作目录不存在，自动回退到可执行文件所在目录查找
+fn resolve_resource_path(path: &std::path::Path) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        return path.to_path_buf();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let candidate = exe_dir.join(path);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 fn run_headless(cfg: AppConfig, dry_run: bool) -> Result<()> {

@@ -1,14 +1,17 @@
 use crate::config::ModelsConfig;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
-pub const PALM_MODEL_URL: &str =
-    "https://huggingface.co/opencv/palm_detection_mediapipe/resolve/main/palm_detection_mediapipe_2023feb.onnx";
-pub const LANDMARK_MODEL_URL: &str =
-    "https://huggingface.co/opencv/handpose_estimation_mediapipe/resolve/main/handpose_estimation_mediapipe_2023feb.onnx";
+const PALM_MODEL_PATH: &str =
+    "opencv/palm_detection_mediapipe/resolve/main/palm_detection_mediapipe_2023feb.onnx";
+const LANDMARK_MODEL_PATH: &str =
+    "opencv/handpose_estimation_mediapipe/resolve/main/handpose_estimation_mediapipe_2023feb.onnx";
+
+/// 优先尝试国内镜像，失败自动回退到 HuggingFace 官方源
+const MIRROR_HOSTS: &[&str] = &["https://hf-mirror.com", "https://huggingface.co"];
 
 #[derive(Debug, Clone)]
 pub struct DownloadProgress {
@@ -39,29 +42,31 @@ pub fn models_ready(cfg: &ModelsConfig) -> bool {
 }
 
 fn file_non_empty(path: &Path) -> bool {
-    fs::metadata(path).map(|m| m.is_file() && m.len() > 1024).unwrap_or(false)
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 1024)
+        .unwrap_or(false)
 }
 
-/// 流式下载缺失的 ONNX 模型，支持实时进度回调
+/// 流式下载缺失的 ONNX 模型，支持镜像回退与实时进度回调
 pub fn download_missing_models<F>(cfg: &ModelsConfig, mut on_progress: F) -> Result<()>
 where
     F: FnMut(DownloadProgress),
 {
     let items = [
-        ("手掌检测模型 (palm_detection)", PALM_MODEL_URL, Path::new(&cfg.palm_detection)),
-        ("21关键点模型 (handpose_estimation)", LANDMARK_MODEL_URL, Path::new(&cfg.hand_landmark)),
+        ("手掌检测模型", PALM_MODEL_PATH, Path::new(&cfg.palm_detection)),
+        ("21关键点模型", LANDMARK_MODEL_PATH, Path::new(&cfg.hand_landmark)),
     ];
 
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(120))
+        .timeout_connect(Duration::from_secs(12))
+        .timeout_read(Duration::from_secs(90))
         .build();
 
     let total_files = items.len();
-    for (idx, (label, url, dest)) in items.iter().enumerate() {
+    for (idx, (label, rel_path, dest)) in items.iter().enumerate() {
         if file_non_empty(dest) {
             on_progress(DownloadProgress {
-                current_file: format!("{label} (已存在)"),
+                current_file: format!("{label} (已就绪)"),
                 file_index: idx + 1,
                 total_files,
                 downloaded_bytes: 1,
@@ -77,10 +82,27 @@ where
             }
         }
 
-        let resp = agent
-            .get(url)
-            .call()
-            .with_context(|| format!("下载 {label} 失败（请检查网络连接）: {url}"))?;
+        let mut last_err = None;
+        let mut resp_opt = None;
+        for host in MIRROR_HOSTS {
+            let url = format!("{host}/{rel_path}");
+            match agent.get(&url).call() {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(format!("{host}: {e}"));
+                }
+            }
+        }
+
+        let resp = resp_opt.ok_or_else(|| {
+            anyhow!(
+                "下载 {label} 失败（已尝试镜像与官方源）: {}",
+                last_err.unwrap_or_default()
+            )
+        })?;
 
         let total_bytes = resp
             .header("Content-Length")

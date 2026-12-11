@@ -117,6 +117,19 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} --verbose
 
+      - name: Download ONNX models for bundling
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\scripts\download_models.ps1
+
+      - name: Download ONNX models for bundling
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          chmod +x scripts/download_models.sh
+          ./scripts/download_models.sh
+
       - name: Package artifacts (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -126,7 +139,7 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/"
           Get-ChildItem "target/${{ matrix.target }}/release" -Filter "*onnxruntime*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$stage/"
           Copy-Item "config.toml", "README.md" "$stage/"
-          Copy-Item "models/README.md" "$stage/models/"
+          Copy-Item "models/README.md", "models/*.onnx" "$stage/models/"
           Copy-Item "scripts/download_models.ps1", "scripts/download_models.sh" "$stage/scripts/"
           Compress-Archive -Path "$stage/*" -DestinationPath "$env:ASSET_BASE.${{ matrix.archive_ext }}" -Force
 
@@ -139,7 +152,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "${STAGE}/"
           cp target/${{ matrix.target }}/release/*onnxruntime* "${STAGE}/" 2>/dev/null || true
           cp config.toml README.md "${STAGE}/"
-          cp models/README.md "${STAGE}/models/"
+          cp models/README.md models/*.onnx "${STAGE}/models/"
           cp scripts/download_models.ps1 scripts/download_models.sh "${STAGE}/scripts/"
           chmod +x "${STAGE}/scripts/download_models.sh"
           tar -czvf "${ASSET_BASE}.${{ matrix.archive_ext }}" -C dist "${ASSET_BASE}"

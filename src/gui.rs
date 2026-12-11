@@ -5,13 +5,31 @@ use crate::downloader::{download_missing_models, models_ready, DownloadProgress}
 use crate::gesture::{GestureKind, GestureProcessor, MouseAction};
 use crate::mouse::MouseController;
 use anyhow::Result;
-use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, RichText, Stroke, TextureHandle, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, TextureHandle,
+    Vec2,
+};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+// 现代深色主题色板
+const BG_CANVAS: Color32 = Color32::from_rgb(13, 16, 23);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(18, 22, 31);
+const BG_CARD: Color32 = Color32::from_rgb(26, 31, 44);
+const BG_CONTROL: Color32 = Color32::from_rgb(35, 42, 58);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(44, 52, 72);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 240, 248);
+const TEXT_MUTED: Color32 = Color32::from_rgb(142, 152, 174);
+
+const ACCENT_GREEN: Color32 = Color32::from_rgb(16, 185, 129);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(59, 130, 246);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
+const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
 
 /// MediaPipe 21 手部关键点骨骼连接关系
 const HAND_CONNECTIONS: &[(usize, usize)] = &[
@@ -79,7 +97,7 @@ struct SharedState {
 
 impl SharedState {
     fn push_log(&mut self, msg: impl Into<String>) {
-        if self.logs.len() >= 50 {
+        if self.logs.len() >= 60 {
             self.logs.pop_front();
         }
         self.logs.push_back(msg.into());
@@ -89,9 +107,9 @@ impl SharedState {
 pub fn run_gui(cfg: AppConfig, config_path: PathBuf, initial_dry_run: bool) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Rust Gesture Mouse — 摄像头手势虚拟鼠标")
-            .with_inner_size([1060.0, 680.0])
-            .with_min_inner_size([820.0, 560.0]),
+            .with_title("Rust Gesture Mouse")
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([880.0, 600.0]),
         ..Default::default()
     };
 
@@ -100,7 +118,7 @@ pub fn run_gui(cfg: AppConfig, config_path: PathBuf, initial_dry_run: bool) -> R
         options,
         Box::new(move |cc| {
             setup_chinese_font(&cc.egui_ctx);
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            apply_modern_dark_theme(&cc.egui_ctx);
             Ok(Box::new(GestureMouseApp::new(
                 cfg,
                 config_path,
@@ -111,7 +129,53 @@ pub fn run_gui(cfg: AppConfig, config_path: PathBuf, initial_dry_run: bool) -> R
     .map_err(|e| anyhow::anyhow!("启动 GUI 窗口失败: {e}"))
 }
 
-/// 尝试加载系统自带中文字体，避免打包大体积字体文件
+/// 定制现代深色主题与舒展间距（强制锁定 Dark，避免被系统浅色主题覆盖）
+fn apply_modern_dark_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(14.0, 8.0);
+    style.spacing.slider_width = 148.0;
+    style.spacing.interact_size.y = 26.0;
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG_CANVAS;
+    v.window_fill = BG_CARD;
+    v.faint_bg_color = Color32::from_rgb(22, 26, 36);
+    v.extreme_bg_color = Color32::from_rgb(10, 12, 18);
+    v.override_text_color = Some(TEXT_PRIMARY);
+    v.selection.bg_fill = ACCENT_BLUE;
+    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+
+    v.widgets.noninteractive.bg_fill = BG_CARD;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MUTED);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+
+    v.widgets.inactive.bg_fill = BG_CONTROL;
+    v.widgets.inactive.weak_bg_fill = BG_CONTROL;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    v.widgets.inactive.corner_radius = CornerRadius::same(8);
+
+    v.widgets.hovered.bg_fill = Color32::from_rgb(48, 57, 78);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 57, 78);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BLUE);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    v.widgets.hovered.corner_radius = CornerRadius::same(8);
+
+    v.widgets.active.bg_fill = ACCENT_BLUE;
+    v.widgets.active.weak_bg_fill = ACCENT_BLUE;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, Color32::WHITE);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    v.widgets.active.corner_radius = CornerRadius::same(8);
+
+    style.visuals = v;
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style(style);
+}
+
+/// 加载系统自带中文字体作为 fallback，零额外打包体积
 fn setup_chinese_font(ctx: &egui::Context) {
     let candidates: &[&str] = if cfg!(target_os = "windows") {
         &[
@@ -163,6 +227,7 @@ struct GestureMouseApp {
     config_path: PathBuf,
     dry_run: bool,
     show_video: bool,
+    show_log_drawer: bool,
     shared: Arc<Mutex<SharedState>>,
     stop_flag: Arc<AtomicBool>,
     worker_handle: Option<JoinHandle<()>>,
@@ -192,9 +257,9 @@ impl GestureMouseApp {
         };
 
         if models_ready(&cfg.models) {
-            init_state.push_log("已检测到 ONNX 模型，正在准备自动启动手势识别...");
+            init_state.push_log("已检测到本地 ONNX 模型，正在自动启动摄像头识别...");
         } else {
-            init_state.push_log("未检测到 ONNX 模型，请点击界面中的「一键下载 ONNX 模型」按钮。");
+            init_state.push_log("未检测到 ONNX 模型，请点击界面按钮一键下载（支持国内镜像）。");
         }
 
         Self {
@@ -202,6 +267,7 @@ impl GestureMouseApp {
             config_path,
             dry_run,
             show_video: true,
+            show_log_drawer: false,
             shared: Arc::new(Mutex::new(init_state)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker_handle: None,
@@ -217,7 +283,7 @@ impl GestureMouseApp {
         }
         if !models_ready(&self.cfg.models) {
             if let Ok(mut s) = self.shared.lock() {
-                s.push_log("[提示] 缺少 ONNX 模型文件，请先点击「一键下载 ONNX 模型」。");
+                s.push_log("[提示] 缺少 ONNX 模型文件，请先下载模型。");
             }
             return;
         }
@@ -233,7 +299,7 @@ impl GestureMouseApp {
         if let Ok(mut s) = shared.lock() {
             s.worker_running = true;
             s.push_log(format!(
-                "正在启动摄像头 #{} 并加载 ONNX 模型...",
+                "正在初始化摄像头 #{} 并加载 ONNX 模型...",
                 cfg.camera.index
             ));
         }
@@ -276,13 +342,13 @@ impl GestureMouseApp {
 
         if let Ok(mut s) = shared.lock() {
             s.download_state = DownloadState::Downloading(DownloadProgress {
-                current_file: "正在连接 HuggingFace...".to_string(),
+                current_file: "正在连接下载镜像...".to_string(),
                 file_index: 0,
                 total_files: 2,
                 downloaded_bytes: 0,
                 total_bytes: None,
             });
-            s.push_log("开始下载 MediaPipe ONNX 模型（约 12MB）...");
+            s.push_log("开始下载 MediaPipe ONNX 模型（优先国内镜像）...");
         }
 
         thread::spawn(move || {
@@ -299,7 +365,7 @@ impl GestureMouseApp {
                 match result {
                     Ok(()) => {
                         s.download_state = DownloadState::Idle;
-                        s.push_log("ONNX 模型下载完成！现在可以点击「启动识别」。");
+                        s.push_log("ONNX 模型下载完成！请点击「启动手势识别」。");
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
@@ -372,7 +438,7 @@ impl eframe::App for GestureMouseApp {
             .map(|l| l.gesture)
             .unwrap_or(GestureKind::None);
 
-        // 上传最新帧到 GPU 纹理
+        // 上传最新摄像头帧到纹理
         if self.show_video {
             if let Some(snap) = &latest {
                 if snap.seq != self.last_uploaded_seq {
@@ -395,283 +461,466 @@ impl eframe::App for GestureMouseApp {
             }
         }
 
-        // 1. 顶部状态栏
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Rust Gesture Mouse");
-                ui.separator();
-
-                let (badge_text, badge_color) = if !has_models {
-                    ("● 缺少 ONNX 模型", Color32::from_rgb(255, 167, 38))
-                } else if !worker_running {
-                    ("● 已停止", Color32::from_rgb(158, 158, 158))
-                } else if is_paused {
-                    ("● 已暂停接管", Color32::from_rgb(255, 112, 67))
-                } else if self.dry_run {
-                    ("● 干跑调试中", Color32::from_rgb(66, 165, 245))
-                } else {
-                    ("● 正在接管鼠标", Color32::from_rgb(0, 230, 118))
-                };
-
-                ui.label(RichText::new(badge_text).color(badge_color).strong());
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("FPS: {:.1}", current_fps));
-                    ui.separator();
-                    ui.label(format!("手势: {}", gesture_cn_label(current_gesture)));
-                });
-            });
-        });
-
-        // 2. 底部日志栏（告别黑框闪退，清晰展示每一步状态与错误）
-        egui::TopBottomPanel::bottom("log_panel")
-            .resizable(true)
-            .default_height(115.0)
-            .min_height(70.0)
+        // 1. 顶部极简导航栏
+        egui::TopBottomPanel::top("header_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SIDEBAR)
+                    .inner_margin(Margin::symmetric(18, 12))
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("运行日志");
-                    if ui.small_button("清空").clicked() {
-                        if let Ok(mut s) = self.shared.lock() {
-                            s.logs.clear();
-                        }
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &logs {
-                            let color = if line.contains("失败") || line.contains("错误") {
-                                Color32::from_rgb(255, 110, 110)
-                            } else if line.contains("警告") || line.contains("提示") {
-                                Color32::from_rgb(255, 200, 87)
-                            } else {
-                                Color32::from_rgb(210, 215, 220)
-                            };
-                            ui.label(RichText::new(line).color(color).monospace().size(12.0));
-                        }
+                    ui.label(
+                        RichText::new("Rust Gesture Mouse")
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    draw_pill(
+                        ui,
+                        concat!("v", env!("CARGO_PKG_VERSION")),
+                        TEXT_MUTED,
+                        BG_CONTROL,
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (status_text, status_color) = if !has_models {
+                            ("缺少模型", ACCENT_AMBER)
+                        } else if !worker_running {
+                            ("已停止", TEXT_MUTED)
+                        } else if is_paused {
+                            ("已暂停接管", ACCENT_AMBER)
+                        } else if self.dry_run {
+                            ("干跑调试", ACCENT_BLUE)
+                        } else {
+                            ("正在接管鼠标", ACCENT_GREEN)
+                        };
+
+                        draw_status_pill(ui, status_text, status_color);
+                        ui.add_space(6.0);
+                        draw_pill(
+                            ui,
+                            &format!("{:.1} FPS", current_fps),
+                            TEXT_PRIMARY,
+                            BG_CARD,
+                        );
+                        ui.add_space(4.0);
+                        draw_pill(
+                            ui,
+                            gesture_cn_label(current_gesture),
+                            ACCENT_CYAN,
+                            BG_CARD,
+                        );
                     });
+                });
             });
 
-        // 3. 右侧控制面板
-        egui::SidePanel::right("control_panel")
+        // 2. 底部极简单行状态条 + 可折叠日志抽屉
+        egui::TopBottomPanel::bottom("status_footer")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SIDEBAR)
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let last_msg = logs
+                        .back()
+                        .map(|s| s.as_str())
+                        .unwrap_or("就绪");
+                    let msg_color = log_color(last_msg);
+                    ui.label(RichText::new(last_msg).size(12.5).color(msg_color));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_text = if self.show_log_drawer {
+                            "收起日志"
+                        } else {
+                            "查看日志"
+                        };
+                        if ui.small_button(toggle_text).clicked() {
+                            self.show_log_drawer = !self.show_log_drawer;
+                        }
+                        if self.show_log_drawer && ui.small_button("清空").clicked() {
+                            if let Ok(mut s) = self.shared.lock() {
+                                s.logs.clear();
+                            }
+                        }
+                    });
+                });
+
+                if self.show_log_drawer {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(BG_CANVAS)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(120.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for line in &logs {
+                                        ui.label(
+                                            RichText::new(line)
+                                                .size(12.0)
+                                                .monospace()
+                                                .color(log_color(line)),
+                                        );
+                                    }
+                                });
+                        });
+                }
+            });
+
+        // 3. 右侧卡片式控制栏
+        egui::SidePanel::right("control_sidebar")
             .resizable(false)
-            .exact_width(300.0)
+            .exact_width(330.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SIDEBAR)
+                    .inner_margin(Margin::same(14))
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+            )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.heading("控制中心");
-                    ui.add_space(6.0);
+                    // 卡片 1：运行控制
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        section_title(ui, "运行控制");
+                        ui.add_space(6.0);
 
-                    // 主启停按钮
-                    ui.horizontal(|ui| {
                         if worker_running {
-                            if ui
-                                .add_sized(
-                                    [134.0, 34.0],
-                                    egui::Button::new(
-                                        RichText::new("⏹ 停止识别").color(Color32::WHITE),
-                                    )
-                                    .fill(Color32::from_rgb(198, 40, 40)),
+                            ui.columns(2, |cols| {
+                                let stop_btn = egui::Button::new(
+                                    RichText::new("停止识别")
+                                        .color(Color32::WHITE)
+                                        .strong(),
                                 )
-                                .clicked()
-                            {
-                                self.stop_worker();
-                            }
-
-                            let pause_label = if is_paused {
-                                "▶ 恢复接管"
-                            } else {
-                                "⏸ 暂停接管"
-                            };
-                            if ui
-                                .add_sized([134.0, 34.0], egui::Button::new(pause_label))
-                                .clicked()
-                            {
-                                if let Ok(mut s) = self.shared.lock() {
-                                    s.pause_override = Some(!is_paused);
+                                .fill(ACCENT_RED)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(cols[0].available_width(), 36.0));
+                                if cols[0].add(stop_btn).clicked() {
+                                    self.stop_worker();
                                 }
-                            }
-                        } else {
-                            let start_btn = ui.add_enabled(
-                                has_models,
-                                egui::Button::new(
-                                    RichText::new("▶ 启动手势识别").color(Color32::BLACK),
+
+                                let (p_text, p_fill) = if is_paused {
+                                    ("恢复接管", ACCENT_GREEN)
+                                } else {
+                                    ("暂停接管", BG_CONTROL)
+                                };
+                                let pause_btn = egui::Button::new(
+                                    RichText::new(p_text).color(Color32::WHITE).strong(),
                                 )
-                                .fill(Color32::from_rgb(0, 210, 110))
-                                .min_size(Vec2::new(274.0, 36.0)),
-                            );
-                            if start_btn.clicked() {
+                                .fill(p_fill)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(cols[1].available_width(), 36.0));
+                                if cols[1].add(pause_btn).clicked() {
+                                    if let Ok(mut s) = self.shared.lock() {
+                                        s.pause_override = Some(!is_paused);
+                                    }
+                                }
+                            });
+                        } else {
+                            let start_btn = egui::Button::new(
+                                RichText::new("启动手势识别")
+                                    .size(14.0)
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(if has_models {
+                                ACCENT_GREEN
+                            } else {
+                                Color32::from_rgb(45, 55, 72)
+                            })
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(ui.available_width(), 38.0));
+
+                            if ui.add_enabled(has_models, start_btn).clicked() {
                                 self.start_worker(ctx);
                             }
                         }
-                    });
 
-                    ui.add_space(8.0);
-                    ui.separator();
-
-                    // 模型状态
-                    ui.strong("ONNX 模型状态");
-                    if has_models {
-                        ui.label(
-                            RichText::new("✓ 手掌检测与 21 关键点模型已就绪")
-                                .color(Color32::from_rgb(0, 230, 118)),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("✗ 未找到模型文件（首次运行需下载）")
-                                .color(Color32::from_rgb(255, 167, 38)),
-                        );
-                        if let DownloadState::Downloading(prog) = &download_state {
-                            ui.add(
-                                egui::ProgressBar::new(prog.fraction())
-                                    .text(format!(
-                                        "{} ({:.1}%)",
-                                        prog.current_file,
-                                        prog.fraction() * 100.0
-                                    ))
-                                    .animate(true),
+                        ui.add_space(6.0);
+                        let mut changed = false;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("摄像头设备").color(TEXT_MUTED));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_enabled(
+                                        !worker_running,
+                                        egui::DragValue::new(&mut self.cfg.camera.index)
+                                            .range(0..=8)
+                                            .prefix("#"),
+                                    );
+                                },
                             );
-                        } else if ui.button("⬇ 一键下载 ONNX 模型").clicked() {
-                            self.trigger_model_download(ctx);
+                        });
+                        changed |= ui
+                            .checkbox(&mut self.cfg.camera.flip_horizontal, "水平镜像画面")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut self.dry_run, "干跑调试（仅识别不移动鼠标）")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut self.show_video, "渲染实时摄像头画面")
+                            .changed();
+                        if changed {
+                            self.sync_params_to_shared();
                         }
-                    }
-
-                    ui.add_space(8.0);
-                    ui.separator();
-
-                    // 实时参数热调节
-                    ui.strong("实时参数调节");
-                    let mut changed = false;
-
-                    ui.horizontal(|ui| {
-                        ui.label("摄像头索引:");
-                        ui.add_enabled(
-                            !worker_running,
-                            egui::DragValue::new(&mut self.cfg.camera.index).range(0..=8),
-                        );
                     });
-
-                    changed |= ui
-                        .checkbox(&mut self.cfg.camera.flip_horizontal, "水平镜像翻转")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.dry_run, "干跑调试模式（不移动真实鼠标）")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.show_video, "显示实时摄像头画面")
-                        .changed();
-
-                    ui.add_space(4.0);
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.cfg.cursor.roi_ratio, 0.35..=0.95)
-                                .text("有效区 ROI"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.cfg.cursor.sensitivity, 0.5..=2.0)
-                                .text("光标灵敏度"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.cfg.cursor.filter_min_cutoff, 0.2..=4.0)
-                                .text("静止防抖"),
-                        )
-                        .on_hover_text("One-Euro Filter min_cutoff：值越小，手静止时光标越稳")
-                        .changed();
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.cfg.cursor.filter_beta, 0.0..=0.15)
-                                .text("快速跟手"),
-                        )
-                        .on_hover_text("One-Euro Filter beta：值越大，快速挥手延迟越低")
-                        .changed();
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.cfg.gesture.scroll_sensitivity, 5.0..=50.0)
-                                .text("滚轮速度"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.cfg.gesture.scroll_invert, "反转滚轮方向")
-                        .changed();
-
-                    if changed {
-                        self.sync_params_to_shared();
-                    }
-
-                    ui.add_space(6.0);
-                    if ui.button("💾 保存当前配置到 config.toml").clicked() {
-                        match self.cfg.save(&self.config_path) {
-                            Ok(()) => {
-                                if let Ok(mut s) = self.shared.lock() {
-                                    s.push_log(format!(
-                                        "配置已保存到 {}",
-                                        self.config_path.display()
-                                    ));
-                                }
-                            }
-                            Err(err) => {
-                                if let Ok(mut s) = self.shared.lock() {
-                                    s.push_log(format!("[保存失败] {err:#}"));
-                                }
-                            }
-                        }
-                    }
 
                     ui.add_space(10.0);
-                    ui.separator();
 
-                    // 手势速查表
-                    ui.strong("手势操作速查");
-                    ui.add_space(4.0);
-                    egui::Grid::new("gesture_guide")
-                        .striped(true)
-                        .spacing([10.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.label("☝ 食指伸直");
-                            ui.label("移动鼠标光标");
-                            ui.end_row();
-                            ui.label("🤏 拇指+食指短捏");
-                            ui.label("左键单击 / 双击");
-                            ui.end_row();
-                            ui.label("🤏 拇指+食指长捏");
-                            ui.label("按住左键拖拽");
-                            ui.end_row();
-                            ui.label("👌 拇指+中指捏合");
-                            ui.label("鼠标右键单击");
-                            ui.end_row();
-                            ui.label("✌ 食指+中指并拢");
-                            ui.label("上下滚动滚轮");
-                            ui.end_row();
-                            ui.label("🖐 五指张开 1.5s");
-                            ui.label("暂停 / 恢复接管");
-                            ui.end_row();
-                        });
+                    // 卡片 2：手感调优
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        section_title(ui, "手感调优");
+                        ui.add_space(4.0);
+
+                        let mut changed = false;
+                        changed |= slider_row(
+                            ui,
+                            "有效区 ROI",
+                            &mut self.cfg.cursor.roi_ratio,
+                            0.35..=0.95,
+                            "中央映射比例：越小手臂移动越轻松",
+                        );
+                        changed |= slider_row(
+                            ui,
+                            "光标灵敏度",
+                            &mut self.cfg.cursor.sensitivity,
+                            0.5..=2.0,
+                            "以屏幕中心为基准的速度倍率",
+                        );
+                        changed |= slider_row(
+                            ui,
+                            "静止防抖",
+                            &mut self.cfg.cursor.filter_min_cutoff,
+                            0.2..=4.0,
+                            "One-Euro Filter min_cutoff：越小静止越稳",
+                        );
+                        changed |= slider_row(
+                            ui,
+                            "快速跟手",
+                            &mut self.cfg.cursor.filter_beta,
+                            0.0..=0.15,
+                            "One-Euro Filter beta：越大快速移动延迟越低",
+                        );
+                        changed |= slider_row(
+                            ui,
+                            "滚轮速度",
+                            &mut self.cfg.gesture.scroll_sensitivity,
+                            5.0..=50.0,
+                            "双指并拢上下滑动的滚轮倍率",
+                        );
+                        changed |= ui
+                            .checkbox(&mut self.cfg.gesture.scroll_invert, "反转滚轮方向")
+                            .changed();
+
+                        if changed {
+                            self.sync_params_to_shared();
+                        }
+
+                        ui.add_space(6.0);
+                        let save_btn = egui::Button::new("保存配置到 config.toml")
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(ui.available_width(), 32.0));
+                        if ui.add(save_btn).clicked() {
+                            match self.cfg.save(&self.config_path) {
+                                Ok(()) => {
+                                    if let Ok(mut s) = self.shared.lock() {
+                                        s.push_log(format!(
+                                            "配置已保存至 {}",
+                                            self.config_path.display()
+                                        ));
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Ok(mut s) = self.shared.lock() {
+                                        s.push_log(format!("[保存失败] {err:#}"));
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    // 卡片 3：手势速查（零 Emoji，干净胶囊排版）
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        section_title(ui, "手势速查");
+                        ui.add_space(6.0);
+
+                        let items = [
+                            ("食指伸直", "移动光标", ACCENT_GREEN),
+                            ("拇指+食指短捏", "左键单击 / 双击", ACCENT_BLUE),
+                            ("拇指+食指长捏", "按住左键拖拽", ACCENT_BLUE),
+                            ("拇指+中指捏合", "鼠标右键单击", ACCENT_CYAN),
+                            ("食指+中指并拢", "上下滚动滚轮", ACCENT_CYAN),
+                            ("五指张开 1.5s", "暂停 / 恢复接管", ACCENT_AMBER),
+                        ];
+                        for (gesture_name, desc, color) in items {
+                            ui.horizontal(|ui| {
+                                draw_pill(ui, gesture_name, color, BG_CANVAS);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(RichText::new(desc).size(12.5).color(TEXT_MUTED));
+                                    },
+                                );
+                            });
+                        }
+                    });
                 });
             });
 
-        // 4. 中央实时预览画面区
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if !has_models {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(80.0);
-                    ui.heading("欢迎使用 Rust Gesture Mouse");
-                    ui.add_space(12.0);
-                    ui.label("首次运行需要下载两个轻量级 MediaPipe ONNX 手部识别模型（总计约 12MB）。");
-                    ui.add_space(16.0);
+        // 4. 中央主舞台
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(16)))
+            .show(ctx, |ui| {
+                if !has_models {
+                    render_missing_model_stage(ui, &download_state, || {
+                        self.trigger_model_download(ctx);
+                    });
+                    return;
+                }
 
-                    match &download_state {
+                if !worker_running {
+                    render_idle_stage(ui, || {
+                        self.start_worker(ctx);
+                    });
+                    return;
+                }
+
+                if !self.show_video {
+                    render_headless_preview_stage(ui, is_paused, current_gesture, current_fps);
+                    return;
+                }
+
+                render_video_stage(
+                    ui,
+                    self.video_texture.as_ref(),
+                    self.cfg.cursor.roi_ratio,
+                    latest.as_ref(),
+                    is_paused,
+                    current_gesture,
+                    current_fps,
+                );
+            });
+
+        if worker_running || matches!(download_state, DownloadState::Downloading(_)) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+}
+
+fn section_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .size(13.5)
+            .strong()
+            .color(TEXT_PRIMARY),
+    );
+}
+
+fn slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    hint: &str,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.5).color(TEXT_MUTED))
+            .on_hover_text(hint);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let resp = ui
+                .add(egui::Slider::new(value, range).show_value(true))
+                .on_hover_text(hint);
+            changed = resp.changed();
+        });
+    });
+    changed
+}
+
+fn draw_pill(ui: &mut egui::Ui, text: &str, text_color: Color32, bg: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(99))
+        .inner_margin(Margin::symmetric(9, 3))
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.5).color(text_color).strong());
+        });
+}
+
+fn draw_status_pill(ui: &mut egui::Ui, text: &str, dot_color: Color32) {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .corner_radius(CornerRadius::same(99))
+        .inner_margin(Margin::symmetric(10, 4))
+        .stroke(Stroke::new(1.0, dot_color.linear_multiply(0.5)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                let p = ui.painter();
+                p.circle_filled(rect.center(), 5.0, dot_color.linear_multiply(0.3));
+                p.circle_filled(rect.center(), 3.2, dot_color);
+                ui.label(RichText::new(text).size(12.0).color(TEXT_PRIMARY).strong());
+            });
+        });
+}
+
+fn render_missing_model_stage(
+    ui: &mut egui::Ui,
+    download_state: &DownloadState,
+    mut on_download: impl FnMut(),
+) {
+    ui.centered_and_justified(|ui| {
+        card_frame()
+            .inner_margin(Margin::same(28))
+            .show(ui, |ui| {
+                ui.set_max_width(440.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("缺少 ONNX 手部识别模型")
+                            .size(20.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(
+                            "未在 models/ 目录中找到模型文件。点击下方按钮自动下载（约 12MB，优先使用国内高速镜像）。",
+                        )
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(20.0);
+
+                    match download_state {
                         DownloadState::Downloading(prog) => {
                             ui.add(
                                 egui::ProgressBar::new(prog.fraction())
-                                    .desired_width(360.0)
+                                    .desired_width(340.0)
+                                    .desired_height(24.0)
+                                    .corner_radius(CornerRadius::same(8))
                                     .text(format!(
-                                        "{} ({:.1}%)",
+                                        "{}  {:.1}%",
                                         prog.current_file,
                                         prog.fraction() * 100.0
                                     ))
@@ -679,202 +928,285 @@ impl eframe::App for GestureMouseApp {
                             );
                         }
                         DownloadState::Error(err) => {
-                            ui.label(
-                                RichText::new(format!("下载出错: {err}"))
-                                    .color(Color32::from_rgb(255, 110, 110)),
-                            );
-                            ui.add_space(10.0);
-                            if ui
-                                .add_sized(
-                                    [220.0, 40.0],
-                                    egui::Button::new("🔄 重试一键下载 ONNX 模型"),
-                                )
-                                .clicked()
-                            {
-                                self.trigger_model_download(ctx);
+                            ui.label(RichText::new(format!("下载出错: {err}")).color(ACCENT_RED));
+                            ui.add_space(12.0);
+                            let btn = egui::Button::new(
+                                RichText::new("重试下载 ONNX 模型")
+                                    .size(14.0)
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(ACCENT_BLUE)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(220.0, 40.0));
+                            if ui.add(btn).clicked() {
+                                on_download();
                             }
                         }
                         DownloadState::Idle => {
-                            if ui
-                                .add_sized(
-                                    [220.0, 42.0],
-                                    egui::Button::new(
-                                        RichText::new("⬇ 一键下载 ONNX 模型")
-                                            .size(15.0)
-                                            .color(Color32::BLACK),
-                                    )
-                                    .fill(Color32::from_rgb(0, 210, 110)),
-                                )
-                                .clicked()
-                            {
-                                self.trigger_model_download(ctx);
+                            let btn = egui::Button::new(
+                                RichText::new("一键下载 ONNX 模型")
+                                    .size(14.5)
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(ACCENT_GREEN)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(220.0, 42.0));
+                            if ui.add(btn).clicked() {
+                                on_download();
                             }
                         }
                     }
                 });
-                return;
-            }
+            });
+    });
+}
 
-            if !worker_running {
+fn render_idle_stage(ui: &mut egui::Ui, mut on_start: impl FnMut()) {
+    ui.centered_and_justified(|ui| {
+        card_frame()
+            .inner_margin(Margin::same(28))
+            .show(ui, |ui| {
+                ui.set_max_width(420.0);
                 ui.vertical_centered(|ui| {
-                    ui.add_space(110.0);
-                    ui.heading("摄像头手势识别已就绪");
-                    ui.add_space(10.0);
-                    ui.label("点击右侧或下方按钮开启摄像头识别，将手置于绿色 ROI 框内即可流畅操控鼠标。");
+                    ui.label(
+                        RichText::new("手势虚拟鼠标已就绪")
+                            .size(20.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("点击下方按钮启动摄像头识别，将手放入中央绿色瞄准框内即可流畅控鼠。")
+                            .color(TEXT_MUTED),
+                    );
                     ui.add_space(18.0);
-                    if ui
-                        .add_sized(
-                            [200.0, 42.0],
-                            egui::Button::new(
-                                RichText::new("▶ 启动手势识别")
-                                    .size(15.0)
-                                    .color(Color32::BLACK),
-                            )
-                            .fill(Color32::from_rgb(0, 210, 110)),
-                        )
-                        .clicked()
-                    {
-                        self.start_worker(ctx);
+                    let btn = egui::Button::new(
+                        RichText::new("启动手势识别")
+                            .size(14.5)
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(ACCENT_GREEN)
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(200.0, 42.0));
+                    if ui.add(btn).clicked() {
+                        on_start();
                     }
                 });
-                return;
-            }
+            });
+    });
+}
 
-            if !self.show_video {
+fn render_headless_preview_stage(
+    ui: &mut egui::Ui,
+    is_paused: bool,
+    gesture: GestureKind,
+    fps: f32,
+) {
+    ui.centered_and_justified(|ui| {
+        card_frame()
+            .inner_margin(Margin::same(28))
+            .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(120.0);
-                    ui.heading("后台低功耗运行中");
+                    ui.label(
+                        RichText::new("低功耗后台运行中")
+                            .size(19.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "状态: {}   |   手势: {}   |   {:.1} FPS",
+                            if is_paused { "已暂停" } else { "接管中" },
+                            gesture_cn_label(gesture),
+                            fps
+                        ))
+                        .color(ACCENT_CYAN),
+                    );
                     ui.add_space(8.0);
-                    ui.label(format!(
-                        "当前状态: {} | 手势: {} | {:.1} FPS",
-                        if is_paused { "已暂停" } else { "接管中" },
-                        gesture_cn_label(current_gesture),
-                        current_fps
-                    ));
-                    ui.label("可在右侧勾选「显示实时摄像头画面」重新开启预览。");
+                    ui.label(
+                        RichText::new("可在右侧勾选「渲染实时摄像头画面」重新开启画面预览。")
+                            .color(TEXT_MUTED),
+                    );
                 });
-                return;
-            }
+            });
+    });
+}
 
-            if let Some(tex) = &self.video_texture {
-                let avail = ui.available_size();
-                let tex_size = tex.size_vec2();
-                let scale = (avail.x / tex_size.x.max(1.0))
-                    .min(avail.y / tex_size.y.max(1.0))
-                    .max(0.1);
-                let draw_size = tex_size * scale;
+fn render_video_stage(
+    ui: &mut egui::Ui,
+    texture: Option<&TextureHandle>,
+    roi_ratio: f32,
+    latest: Option<&FrameSnapshot>,
+    is_paused: bool,
+    gesture: GestureKind,
+    fps: f32,
+) {
+    let container = egui::Frame::new()
+        .fill(Color32::from_rgb(10, 12, 18))
+        .corner_radius(CornerRadius::same(14))
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .inner_margin(Margin::same(8));
 
-                let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
-                let img_rect = Rect::from_center_size(rect.center(), draw_size);
-                let painter = ui.painter();
+    container.show(ui, |ui| {
+        let Some(tex) = texture else {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("正在开启摄像头与 ONNX 推理引擎...").color(TEXT_MUTED));
+                });
+            });
+            return;
+        };
 
-                // 渲染镜像摄像头画面
-                painter.image(
-                    tex.id(),
-                    img_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+        let avail = ui.available_size();
+        let tex_size = tex.size_vec2();
+        let scale = (avail.x / tex_size.x.max(1.0))
+            .min(avail.y / tex_size.y.max(1.0))
+            .max(0.1);
+        let draw_size = tex_size * scale;
 
-                // 绘制中央 ROI 有效区映射框
-                let ratio = self.cfg.cursor.roi_ratio.clamp(0.30, 1.0);
-                let margin = (1.0 - ratio) * 0.5;
-                let roi_rect = Rect::from_min_max(
+        let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+        let img_rect = Rect::from_center_size(rect.center(), draw_size);
+        let painter = ui.painter();
+
+        // 渲染摄像头镜像画面
+        painter.image(
+            tex.id(),
+            img_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        // 绘制中央 ROI 有效区科技感四角瞄准角标（Corner Brackets）
+        let ratio = roi_ratio.clamp(0.30, 1.0);
+        let margin = (1.0 - ratio) * 0.5;
+        let roi_rect = Rect::from_min_max(
+            Pos2::new(
+                img_rect.min.x + img_rect.width() * margin,
+                img_rect.min.y + img_rect.height() * margin,
+            ),
+            Pos2::new(
+                img_rect.min.x + img_rect.width() * (1.0 - margin),
+                img_rect.min.y + img_rect.height() * (1.0 - margin),
+            ),
+        );
+        let roi_color = if is_paused { ACCENT_AMBER } else { ACCENT_GREEN };
+        // 极淡参考线
+        painter.rect_stroke(
+            roi_rect,
+            6.0,
+            Stroke::new(1.0, roi_color.linear_multiply(0.28)),
+            egui::StrokeKind::Inside,
+        );
+        draw_corner_brackets(painter, roi_rect, 18.0, Stroke::new(2.5, roi_color));
+
+        // 绘制手部检测框与 21 关键点骨骼
+        if let Some(snap) = latest {
+            if let Some(det) = &snap.hand {
+                let hand_rect = Rect::from_min_max(
                     Pos2::new(
-                        img_rect.min.x + img_rect.width() * margin,
-                        img_rect.min.y + img_rect.height() * margin,
+                        img_rect.min.x + det.roi.x_min * img_rect.width(),
+                        img_rect.min.y + det.roi.y_min * img_rect.height(),
                     ),
                     Pos2::new(
-                        img_rect.min.x + img_rect.width() * (1.0 - margin),
-                        img_rect.min.y + img_rect.height() * (1.0 - margin),
+                        img_rect.min.x + det.roi.x_max * img_rect.width(),
+                        img_rect.min.y + det.roi.y_max * img_rect.height(),
                     ),
                 );
-                let roi_color = if is_paused {
-                    Color32::from_rgb(255, 85, 51)
-                } else {
-                    Color32::from_rgb(0, 230, 118)
-                };
                 painter.rect_stroke(
-                    roi_rect,
-                    4.0,
-                    Stroke::new(2.0, roi_color),
+                    hand_rect,
+                    6.0,
+                    Stroke::new(1.2, ACCENT_AMBER.linear_multiply(0.7)),
                     egui::StrokeKind::Inside,
                 );
 
-                // 绘制手部 ROI 框与 21 关键点骨骼
-                if let Some(snap) = &latest {
-                    if let Some(det) = &snap.hand {
-                        let hand_rect = Rect::from_min_max(
-                            Pos2::new(
-                                img_rect.min.x + det.roi.x_min * img_rect.width(),
-                                img_rect.min.y + det.roi.y_min * img_rect.height(),
-                            ),
-                            Pos2::new(
-                                img_rect.min.x + det.roi.x_max * img_rect.width(),
-                                img_rect.min.y + det.roi.y_max * img_rect.height(),
-                            ),
-                        );
-                        painter.rect_stroke(
-                            hand_rect,
-                            2.0,
-                            Stroke::new(1.5, Color32::from_rgb(255, 213, 79)),
-                            egui::StrokeKind::Inside,
-                        );
-
-                        for &(a, b) in HAND_CONNECTIONS {
-                            let pa = det.landmarks[a];
-                            let pb = det.landmarks[b];
-                            let p1 = Pos2::new(
-                                img_rect.min.x + pa.x * img_rect.width(),
-                                img_rect.min.y + pa.y * img_rect.height(),
-                            );
-                            let p2 = Pos2::new(
-                                img_rect.min.x + pb.x * img_rect.width(),
-                                img_rect.min.y + pb.y * img_rect.height(),
-                            );
-                            painter.line_segment(
-                                [p1, p2],
-                                Stroke::new(2.0, Color32::from_rgb(41, 182, 246)),
-                            );
-                        }
-
-                        for (idx, p) in det.landmarks.iter().enumerate() {
-                            let center = Pos2::new(
-                                img_rect.min.x + p.x * img_rect.width(),
-                                img_rect.min.y + p.y * img_rect.height(),
-                            );
-                            let color = match idx {
-                                8 => Color32::from_rgb(0, 255, 136),
-                                4 | 12 => Color32::from_rgb(255, 64, 129),
-                                _ => Color32::from_rgb(255, 82, 82),
-                            };
-                            painter.circle_filled(center, 4.0, color);
-                        }
-                    }
-
-                    // 顶部绘制五指张开暂停切换进度条
-                    if snap.pause_progress > 0.01 {
-                        let bar_rect = Rect::from_min_size(
-                            img_rect.min,
-                            Vec2::new(img_rect.width() * snap.pause_progress.clamp(0.0, 1.0), 7.0),
-                        );
-                        painter.rect_filled(bar_rect, 0.0, Color32::from_rgb(255, 179, 0));
-                    }
+                for &(a, b) in HAND_CONNECTIONS {
+                    let pa = det.landmarks[a];
+                    let pb = det.landmarks[b];
+                    let p1 = Pos2::new(
+                        img_rect.min.x + pa.x * img_rect.width(),
+                        img_rect.min.y + pa.y * img_rect.height(),
+                    );
+                    let p2 = Pos2::new(
+                        img_rect.min.x + pb.x * img_rect.width(),
+                        img_rect.min.y + pb.y * img_rect.height(),
+                    );
+                    painter.line_segment([p1, p2], Stroke::new(2.2, ACCENT_CYAN));
                 }
-            } else {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(120.0);
-                    ui.spinner();
-                    ui.add_space(8.0);
-                    ui.label("正在初始化摄像头画面与 ONNX 推理引擎...");
-                });
-            }
-        });
 
-        // 运行中或下载中保持刷新
-        if worker_running || matches!(download_state, DownloadState::Downloading(_)) {
-            ctx.request_repaint_after(Duration::from_millis(16));
+                for (idx, p) in det.landmarks.iter().enumerate() {
+                    let center = Pos2::new(
+                        img_rect.min.x + p.x * img_rect.width(),
+                        img_rect.min.y + p.y * img_rect.height(),
+                    );
+                    let (r, color) = match idx {
+                        8 => (5.0, ACCENT_GREEN),
+                        4 | 12 => (4.5, Color32::from_rgb(244, 114, 182)),
+                        _ => (3.5, Color32::from_rgb(248, 250, 252)),
+                    };
+                    painter.circle_filled(center, r + 2.0, color.linear_multiply(0.28));
+                    painter.circle_filled(center, r, color);
+                }
+            }
+
+            // 五指张开暂停切换进度条
+            if snap.pause_progress > 0.01 {
+                let bar_rect = Rect::from_min_size(
+                    img_rect.min,
+                    Vec2::new(img_rect.width() * snap.pause_progress.clamp(0.0, 1.0), 6.0),
+                );
+                painter.rect_filled(bar_rect, 3.0, ACCENT_AMBER);
+            }
         }
+
+        // 左上角半透明悬浮 HUD
+        let hud_pos = img_rect.min + Vec2::new(12.0, 12.0);
+        let hud_text = format!("{}  |  {:.0} FPS", gesture_cn_label(gesture), fps);
+        let galley = painter.layout_no_wrap(
+            hud_text,
+            egui::FontId::proportional(12.5),
+            TEXT_PRIMARY,
+        );
+        let hud_rect = Rect::from_min_size(hud_pos, galley.size() + Vec2::new(16.0, 8.0));
+        painter.rect_filled(hud_rect, 6.0, Color32::from_rgba_unmultiplied(13, 16, 23, 195));
+        painter.rect_stroke(
+            hud_rect,
+            6.0,
+            Stroke::new(1.0, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(hud_pos + Vec2::new(8.0, 4.0), galley, TEXT_PRIMARY);
+    });
+}
+
+fn draw_corner_brackets(painter: &egui::Painter, rect: Rect, len: f32, stroke: Stroke) {
+    let l = len.min(rect.width() * 0.25).min(rect.height() * 0.25);
+    // 左上
+    painter.line_segment([rect.left_top(), rect.left_top() + Vec2::new(l, 0.0)], stroke);
+    painter.line_segment([rect.left_top(), rect.left_top() + Vec2::new(0.0, l)], stroke);
+    // 右上
+    painter.line_segment([rect.right_top(), rect.right_top() + Vec2::new(-l, 0.0)], stroke);
+    painter.line_segment([rect.right_top(), rect.right_top() + Vec2::new(0.0, l)], stroke);
+    // 左下
+    painter.line_segment([rect.left_bottom(), rect.left_bottom() + Vec2::new(l, 0.0)], stroke);
+    painter.line_segment([rect.left_bottom(), rect.left_bottom() + Vec2::new(0.0, -l)], stroke);
+    // 右下
+    painter.line_segment([rect.right_bottom(), rect.right_bottom() + Vec2::new(-l, 0.0)], stroke);
+    painter.line_segment([rect.right_bottom(), rect.right_bottom() + Vec2::new(0.0, -l)], stroke);
+}
+
+fn log_color(line: &str) -> Color32 {
+    if line.contains("失败") || line.contains("错误") {
+        ACCENT_RED
+    } else if line.contains("警告") || line.contains("提示") {
+        ACCENT_AMBER
+    } else {
+        TEXT_MUTED
     }
 }
 
@@ -920,7 +1252,7 @@ fn run_worker_loop(
         }
     };
     if let Ok(mut s) = shared.lock() {
-        s.push_log("ONNX 模型加载完成，开始实时手势识别！");
+        s.push_log("ONNX 模型加载完成，开始实时手势识别。");
     }
 
     let mut mouse = match MouseController::new() {
@@ -933,7 +1265,7 @@ fn run_worker_loop(
         }
         Err(err) => {
             if let Ok(mut s) = shared.lock() {
-                s.push_log(format!("[警告] 鼠标控制器初始化失败，将仅预览运行: {err:#}"));
+                s.push_log(format!("[警告] 鼠标控制器初始化失败，仅预览运行: {err:#}"));
             }
             None
         }
@@ -946,7 +1278,6 @@ fn run_worker_loop(
     let mut current_fps = 0.0_f32;
 
     while !stop_flag.load(Ordering::SeqCst) {
-        // 读取 UI 热更新参数与手动暂停请求
         let (params, pause_override) = {
             let mut s = shared.lock().unwrap();
             (s.params.clone(), s.pause_override.take())
