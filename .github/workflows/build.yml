@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-release-${{ github.sha }}
+  cancel-in-progress: true
+
 jobs:
   prepare:
     name: Resolve Release Version
@@ -92,6 +96,10 @@ jobs:
             libxkbcommon-dev \
             libx11-dev \
             libxtst-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgtk-3-dev \
             pkg-config
 
       - name: Setup Rust toolchain

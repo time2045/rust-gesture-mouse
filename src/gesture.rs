@@ -32,6 +32,7 @@ pub enum GestureKind {
 }
 
 impl GestureKind {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             GestureKind::None => "IDLE",
@@ -242,6 +243,42 @@ impl GestureProcessor {
     #[allow(dead_code)]
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if paused {
+            self.last_scroll_y = None;
+            self.scroll_accumulator = 0.0;
+        }
+    }
+
+    pub fn update_runtime_params(
+        &mut self,
+        cursor_cfg: CursorConfig,
+        scroll_sensitivity: f32,
+        scroll_invert: bool,
+    ) {
+        let filter_changed = (self.cursor_cfg.filter_min_cutoff - cursor_cfg.filter_min_cutoff)
+            .abs()
+            > 1e-4
+            || (self.cursor_cfg.filter_beta - cursor_cfg.filter_beta).abs() > 1e-4
+            || (self.cursor_cfg.filter_d_cutoff - cursor_cfg.filter_d_cutoff).abs() > 1e-4;
+        if filter_changed {
+            self.filter_x = OneEuroFilter::new(
+                cursor_cfg.filter_min_cutoff,
+                cursor_cfg.filter_beta,
+                cursor_cfg.filter_d_cutoff,
+            );
+            self.filter_y = OneEuroFilter::new(
+                cursor_cfg.filter_min_cutoff,
+                cursor_cfg.filter_beta,
+                cursor_cfg.filter_d_cutoff,
+            );
+        }
+        self.cursor_cfg = cursor_cfg;
+        self.gesture_cfg.scroll_sensitivity = scroll_sensitivity;
+        self.gesture_cfg.scroll_invert = scroll_invert;
     }
 
     #[allow(dead_code)]

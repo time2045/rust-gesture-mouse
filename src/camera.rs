@@ -50,6 +50,10 @@ impl Webcam {
         (self.width, self.height)
     }
 
+    pub fn set_flip_horizontal(&mut self, flip: bool) {
+        self.flip_horizontal = flip;
+    }
+
     /// 采集一帧 RGB 图像，并根据配置执行水平镜像翻转
     pub fn capture_rgb(&mut self) -> Result<RgbImage> {
         let frame = self.camera.frame().context("读取摄像头帧失败")?;

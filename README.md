@@ -1,7 +1,14 @@
 # Rust Gesture Mouse
 
-基于 **Rust + ONNX Runtime (`ort`) + `nokhwa` + `enigo`** 实现的跨平台摄像头手势识别虚拟鼠标。  
-零 OpenCV C++ 重型依赖，开箱即用，支持 GitHub Actions 全自动跨平台编译与发布。
+基于 **Rust + `eframe`/`egui` + ONNX Runtime (`ort`) + `nokhwa` + `enigo`** 实现的跨平台摄像头手势识别虚拟鼠标。  
+零 OpenCV C++ / WebView 重型依赖，双击即开轻量原生桌面界面，内置一键下载模型与实时参数热调节。
+
+## 核心特性
+
+- **原生轻量桌面 GUI**：Windows 下无黑框直启，实时显示镜像摄像头画面、中央 ROI 有效区框与 21 个手部关键点骨骼；
+- **开箱即用**：首次启动若缺少 ONNX 模型，界面直接提供**「一键下载 ONNX 模型」**按钮与进度条；
+- **实时热调参**：右侧面板可直接滑动调节 ROI 有效区比例、鼠标灵敏度、One-Euro 静止防抖/快速跟手参数、滚轮速度与镜像翻转，并一键保存至 `config.toml`；
+- **清晰运行日志**：底部状态日志实时呈现摄像头、模型与手势状态，排障一目了然。
 
 ## 手势操作说明
 
@@ -16,39 +23,23 @@
 
 ## 快速开始
 
-### 1. 下载 ONNX 模型
+### 方式一：直接下载预编译版本（推荐）
+前往 [GitHub Releases](https://github.com/time2045/rust-gesture-mouse/releases) 下载对应系统的压缩包，解压后**直接双击运行** `rust-gesture-mouse.exe`（或 Linux/macOS 对应二进制），首次打开在界面中点击「一键下载 ONNX 模型」即可使用。
 
-- **Windows (PowerShell)**：
-  ```powershell
-  .\scripts\download_models.ps1
-  ```
-- **Linux / macOS**：
-  ```bash
-  chmod +x scripts/download_models.sh
-  ./scripts/download_models.sh
-  ```
-
-### 2. 编译并运行
-
+### 方式二：从源码编译运行
 ```bash
-# 开启实时调试预览窗口（推荐首次使用时开启，观察 ROI 框与 21 关键点骨骼）
-cargo run --release -- --preview
-
-# 仅调试手势识别，不移动真实鼠标
-cargo run --release -- --preview --dry-run
-
-# 无界面后台低开销运行
+# 默认打开桌面 GUI 界面
 cargo run --release
+
+# 干跑调试模式（不移动真实鼠标）
+cargo run --release -- --dry-run
+
+# 无界面纯后台运行
+cargo run --release -- --headless
 ```
-
-### 3. 自定义配置
-
-直接编辑项目根目录的 `config.toml` 即可调整摄像头索引、镜像翻转、ROI 有效区比例、One-Euro Filter 平滑参数、防抖帧数与滚轮灵敏度。
 
 ## GitHub Actions 自动编译与发布
 
 仓库地址：[https://github.com/time2045/rust-gesture-mouse](https://github.com/time2045/rust-gesture-mouse)
 
-仓库已内置 `.github/workflows/build.yml`，每次构建都会自动生成带版本号的压缩包与 `SHA256SUMS.txt` 并发布到 [GitHub Releases](https://github.com/time2045/rust-gesture-mouse/releases)：
-- **正式版本发布**：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）或在 Actions 页面手动触发并填写 `release_version`；
-- **主干自动构建发布**：推送到 `main` 分支会自动生成 `v<Cargo版本>-build.<构建号>` 预发布版本并上传到 Releases。
+仓库内置 `.github/workflows/build.yml`（支持同 commit 并发去重，避免重复构建），每次发布自动生成带版本号的三端压缩包与 `SHA256SUMS.txt` 并发布至 [GitHub Releases](https://github.com/time2045/rust-gesture-mouse/releases)。

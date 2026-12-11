@@ -1,6 +1,6 @@
 [package]
 name = "rust-gesture-mouse"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "基于 Rust 与 ONNX Runtime 的跨平台摄像头手势识别虚拟鼠标"
 repository = "https://github.com/time2045/rust-gesture-mouse"
@@ -10,11 +10,12 @@ license = "MIT"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.4"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 enigo = "0.3"
 image = { version = "=0.25.6", default-features = false }
-minifb = "0.27"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries"] }

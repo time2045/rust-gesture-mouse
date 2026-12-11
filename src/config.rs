@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub camera: CameraConfig,
@@ -36,9 +36,21 @@ impl AppConfig {
             .with_context(|| format!("配置文件解析失败: {}", path.display()))?;
         Ok(cfg)
     }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let content = toml::to_string_pretty(self).context("序列化配置失败")?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).ok();
+            }
+        }
+        fs::write(path, content)
+            .with_context(|| format!("无法写入配置文件: {}", path.display()))?;
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CameraConfig {
     pub index: u32,
@@ -60,7 +72,7 @@ impl Default for CameraConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelsConfig {
     pub palm_detection: String,
@@ -82,7 +94,7 @@ impl Default for ModelsConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CursorConfig {
     pub roi_ratio: f32,
@@ -106,7 +118,7 @@ impl Default for CursorConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GestureConfig {
     pub debounce_frames: u32,
@@ -140,7 +152,7 @@ impl Default for GestureConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PreviewConfig {
     pub enabled: bool,
