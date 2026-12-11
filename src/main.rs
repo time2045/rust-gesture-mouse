@@ -2,6 +2,7 @@
 
 mod camera;
 mod config;
+mod cursor_overlay;
 mod detector;
 mod downloader;
 mod gesture;

@@ -89,7 +89,7 @@ impl Default for ModelsConfig {
             hand_landmark: "models/handpose_estimation_mediapipe_2023feb.onnx".to_string(),
             palm_score_threshold: 0.50,
             landmark_score_threshold: 0.50,
-            intra_threads: 2,
+            intra_threads: 0,
         }
     }
 }
@@ -108,11 +108,11 @@ pub struct CursorConfig {
 impl Default for CursorConfig {
     fn default() -> Self {
         Self {
-            roi_ratio: 0.65,
-            deadzone: 0.0025,
+            roi_ratio: 0.60,
+            deadzone: 0.0015,
             sensitivity: 1.0,
-            filter_min_cutoff: 1.2,
-            filter_beta: 0.025,
+            filter_min_cutoff: 1.5,
+            filter_beta: 25.0,
             filter_d_cutoff: 1.0,
         }
     }
@@ -137,13 +137,13 @@ pub struct GestureConfig {
 impl Default for GestureConfig {
     fn default() -> Self {
         Self {
-            debounce_frames: 3,
-            pinch_enter_ratio: 0.34,
-            pinch_exit_ratio: 0.44,
-            drag_hold_ms: 260,
+            debounce_frames: 2,
+            pinch_enter_ratio: 0.35,
+            pinch_exit_ratio: 0.45,
+            drag_hold_ms: 220,
             double_click_ms: 420,
-            right_click_cooldown_ms: 550,
-            scroll_finger_gap_ratio: 0.32,
+            right_click_cooldown_ms: 500,
+            scroll_finger_gap_ratio: 0.42,
             scroll_sensitivity: 22.0,
             scroll_invert: false,
             pause_hold_ms: 1500,

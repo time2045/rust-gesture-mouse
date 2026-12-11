@@ -17,37 +17,37 @@ hand_landmark = "models/handpose_estimation_mediapipe_2023feb.onnx"
 # 手掌检测与关键点置信度阈值
 palm_score_threshold = 0.50
 landmark_score_threshold = 0.50
-# 推理线程数（0 表示自动）
-intra_threads = 2
+# 推理线程数（0 表示按 CPU 核心数自动优化）
+intra_threads = 0
 
 [cursor]
-# 有效区映射（ROI Padding）：画面中央 65% 映射到全屏 100%
+# 有效区映射（ROI Padding）：画面中央 60% 映射到全屏 100%
 # 范围 0.30 ~ 1.00，值越小手臂移动幅度越轻松
-roi_ratio = 0.65
+roi_ratio = 0.60
 # 死区阈值（归一化屏幕坐标，小于该位移忽略，进一步抑制微抖）
-deadzone = 0.0025
+deadzone = 0.0015
 # 灵敏度倍率（1.0 为 1:1 ROI 映射）
 sensitivity = 1.0
-# One-Euro Filter 参数：
-# min_cutoff 越小静止越稳；beta 越大快速移动越跟手
-filter_min_cutoff = 1.2
-filter_beta = 0.025
+# One-Euro Filter 参数（归一化坐标系 [0, 1]）：
+# min_cutoff 越小静止越稳；beta 越大快速移动越跟手（推荐 15.0 ~ 40.0）
+filter_min_cutoff = 1.5
+filter_beta = 25.0
 filter_d_cutoff = 1.0
 
 [gesture]
-# 连续确认帧数（防抖状态机）
-debounce_frames = 3
+# 离散手势连续确认帧数（普通移动零帧延迟）
+debounce_frames = 2
 # 捏合判定迟滞阈值（相对掌心尺寸比例，enter < exit 防抖）
-pinch_enter_ratio = 0.34
-pinch_exit_ratio = 0.44
+pinch_enter_ratio = 0.35
+pinch_exit_ratio = 0.45
 # 拇指+食指捏合超过此毫秒数转为按住拖拽，短于此值释放则触发左键单击
-drag_hold_ms = 260
+drag_hold_ms = 220
 # 两次左键单击间隔小于此毫秒数判定为双击
 double_click_ms = 420
 # 右键单击冷却时间（毫秒）
-right_click_cooldown_ms = 550
+right_click_cooldown_ms = 500
 # 滚轮手势（食指+中指并拢）两指指尖最大间距比例（相对掌心）
-scroll_finger_gap_ratio = 0.32
+scroll_finger_gap_ratio = 0.42
 # 滚轮灵敏度与反转
 scroll_sensitivity = 22.0
 scroll_invert = false

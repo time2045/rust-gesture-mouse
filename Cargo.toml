@@ -1,6 +1,6 @@
 [package]
 name = "rust-gesture-mouse"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "基于 Rust 与 ONNX Runtime 的跨平台摄像头手势识别虚拟鼠标"
 repository = "https://github.com/time2045/rust-gesture-mouse"
@@ -27,6 +27,11 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "
 [target.'cfg(target_os = "windows")'.dependencies]
 nokhwa = { version = "0.10", features = ["input-msmf"] }
 tray-icon = "0.19"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nokhwa = { version = "0.10", features = ["input-v4l"] }

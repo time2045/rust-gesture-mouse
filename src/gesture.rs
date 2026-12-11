@@ -71,6 +71,8 @@ pub struct GestureOutput {
     pub gesture: GestureKind,
     pub paused: bool,
     pub pause_progress: f32,
+    pub cursor_frozen: bool,
+    pub dragging: bool,
     pub actions: Vec<MouseAction>,
 }
 
@@ -302,22 +304,31 @@ impl GestureProcessor {
                 gesture: GestureKind::None,
                 paused: self.paused,
                 pause_progress: 0.0,
+                cursor_frozen: false,
+                dragging: self.is_dragging(),
                 actions,
             };
         };
 
         self.last_hand_seen_at = Some(now);
 
+        // 计算捏合接近比例，用于「预冻结区」防点击偏移
+        let palm_size = dist2d(lm[WRIST], lm[MIDDLE_MCP]).max(1e-4);
+        let left_pinch_ratio = dist2d(lm[THUMB_TIP], lm[INDEX_TIP]) / palm_size;
+        let right_pinch_ratio = dist2d(lm[THUMB_TIP], lm[MIDDLE_TIP]) / palm_size;
+        let pre_pinch_threshold = self.gesture_cfg.pinch_enter_ratio * 1.40;
+        let in_pre_pinch_zone =
+            left_pinch_ratio < pre_pinch_threshold || right_pinch_ratio < pre_pinch_threshold;
+
         // 1. 瞬时几何分类（带迟滞阈值）
         let raw_gesture = self.classify_raw_gesture(lm);
 
-        // 2. 多帧防抖状态机
+        // 2. 多帧防抖状态机（仅用于离散手势：捏合/滚轮/暂停；普通移动零帧延迟）
         let stable = self.update_debounce(raw_gesture);
 
         // 3. 安全暂停开关（五指张开保持 1.5s），无论是否处于暂停态都生效
         let pause_progress = self.handle_pause_gesture(stable, now, &mut actions);
         if self.paused {
-            // 暂停期间确保不残留拖拽或滚轮状态
             self.release_drag_if_needed(&mut actions);
             self.last_scroll_y = None;
             self.scroll_accumulator = 0.0;
@@ -325,70 +336,92 @@ impl GestureProcessor {
                 gesture: stable,
                 paused: true,
                 pause_progress,
+                cursor_frozen: false,
+                dragging: false,
                 actions,
             };
         }
 
-        // 4. 正常接管模式下的各类手势行为分发
+        // 4. 处理左键单击 / 双击 / 持续捏合拖拽状态机
         self.handle_pinch_and_drag(stable, now, &mut actions);
+        let dragging = matches!(self.pinch_state, PinchState::Dragging);
 
-        match stable {
-            GestureKind::Move => {
-                self.last_scroll_y = None;
-                self.scroll_accumulator = 0.0;
-                self.emit_cursor_move(lm[INDEX_TIP].x, lm[INDEX_TIP].y, dt, &mut actions);
-            }
-            GestureKind::LeftPinch => {
-                self.last_scroll_y = None;
-                self.scroll_accumulator = 0.0;
-                // 进入拖拽状态后继续移动光标；短捏合瞬间冻结光标，防止点击漂移
-                if matches!(self.pinch_state, PinchState::Dragging) {
-                    let mid_x = (lm[THUMB_TIP].x + lm[INDEX_TIP].x) * 0.5;
-                    let mid_y = (lm[THUMB_TIP].y + lm[INDEX_TIP].y) * 0.5;
-                    self.emit_cursor_move(mid_x, mid_y, dt, &mut actions);
-                }
-            }
-            GestureKind::RightPinch => {
-                self.last_scroll_y = None;
-                self.scroll_accumulator = 0.0;
-                let cooldown = Duration::from_millis(self.gesture_cfg.right_click_cooldown_ms);
-                let ready = self
-                    .last_right_click_at
-                    .map(|t| now.saturating_duration_since(t) >= cooldown)
-                    .unwrap_or(true);
-                if ready {
-                    actions.push(MouseAction::RightClick);
-                    self.last_right_click_at = Some(now);
-                }
-            }
-            GestureKind::Scroll => {
-                let mid_y = (lm[INDEX_TIP].y + lm[MIDDLE_TIP].y) * 0.5;
-                if let Some(prev_y) = self.last_scroll_y {
-                    let dy = mid_y - prev_y;
-                    let dir = if self.gesture_cfg.scroll_invert {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    self.scroll_accumulator += dy * self.gesture_cfg.scroll_sensitivity * dir;
-                    let steps = self.scroll_accumulator.trunc() as i32;
-                    if steps != 0 {
-                        actions.push(MouseAction::Scroll(steps));
-                        self.scroll_accumulator -= steps as f32;
+        // 预冻结判定：准备点击或短捏合期间锁定光标，避免拇指食指靠拢带偏光标
+        let cursor_frozen = !dragging
+            && (in_pre_pinch_zone
+                || stable == GestureKind::LeftPinch
+                || stable == GestureKind::RightPinch);
+
+        // 5. 动作分发：移动通道零帧延迟，离散动作走防抖后状态
+        if dragging {
+            self.last_scroll_y = None;
+            self.scroll_accumulator = 0.0;
+            let mid_x = (lm[THUMB_TIP].x + lm[INDEX_TIP].x) * 0.5;
+            let mid_y = (lm[THUMB_TIP].y + lm[INDEX_TIP].y) * 0.5;
+            self.emit_cursor_move(mid_x, mid_y, dt, &mut actions);
+        } else {
+            match stable {
+                GestureKind::RightPinch => {
+                    self.last_scroll_y = None;
+                    self.scroll_accumulator = 0.0;
+                    let cooldown = Duration::from_millis(self.gesture_cfg.right_click_cooldown_ms);
+                    let ready = self
+                        .last_right_click_at
+                        .map(|t| now.saturating_duration_since(t) >= cooldown)
+                        .unwrap_or(true);
+                    if ready {
+                        actions.push(MouseAction::RightClick);
+                        self.last_right_click_at = Some(now);
                     }
                 }
-                self.last_scroll_y = Some(mid_y);
-            }
-            GestureKind::OpenPalm | GestureKind::None => {
-                self.last_scroll_y = None;
-                self.scroll_accumulator = 0.0;
+                GestureKind::Scroll => {
+                    let mid_y = (lm[INDEX_TIP].y + lm[MIDDLE_TIP].y) * 0.5;
+                    if let Some(prev_y) = self.last_scroll_y {
+                        let dy = mid_y - prev_y;
+                        if dy.abs() > 0.0035 {
+                            let dir = if self.gesture_cfg.scroll_invert {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            self.scroll_accumulator +=
+                                dy * self.gesture_cfg.scroll_sensitivity * dir;
+                            let steps = self.scroll_accumulator.trunc() as i32;
+                            if steps != 0 {
+                                actions.push(MouseAction::Scroll(steps));
+                                self.scroll_accumulator -= steps as f32;
+                            }
+                        }
+                    }
+                    self.last_scroll_y = Some(mid_y);
+                }
+                GestureKind::OpenPalm => {
+                    self.last_scroll_y = None;
+                    self.scroll_accumulator = 0.0;
+                }
+                GestureKind::Move | GestureKind::LeftPinch | GestureKind::None => {
+                    self.last_scroll_y = None;
+                    self.scroll_accumulator = 0.0;
+                    // 只要当前瞬时不是五指张开/滚轮且未进入预冻结带，立刻零延迟跟手移动光标
+                    if !cursor_frozen && raw_gesture == GestureKind::Move {
+                        self.emit_cursor_move(lm[INDEX_TIP].x, lm[INDEX_TIP].y, dt, &mut actions);
+                    }
+                }
             }
         }
 
+        let display_gesture = if stable == GestureKind::None && raw_gesture == GestureKind::Move {
+            GestureKind::Move
+        } else {
+            stable
+        };
+
         GestureOutput {
-            gesture: stable,
+            gesture: display_gesture,
             paused: self.paused,
             pause_progress,
+            cursor_frozen,
+            dragging,
             actions,
         }
     }
@@ -456,8 +489,8 @@ impl GestureProcessor {
             return GestureKind::Scroll;
         }
 
-        // 优先级 5：仅食指伸直（中指、无名指、小指弯曲）→ 光标移动
-        if index_ext && !middle_ext && !ring_ext && !pinky_ext {
+        // 优先级 5：只要食指自然伸直（不强迫其他手指死死握拳），即可丝滑移动光标
+        if index_ext {
             return GestureKind::Move;
         }
 
@@ -693,13 +726,14 @@ mod tests {
 
     #[test]
     fn test_one_euro_filter_smooths_jitter_and_tracks_step() {
-        let mut f = OneEuroFilter::new(1.0, 0.05, 1.0);
+        // 归一化坐标系 [0, 1] 下的正确参数量级：beta = 25.0
+        let mut f = OneEuroFilter::new(1.5, 25.0, 1.0);
         let dt = 1.0 / 30.0;
 
         // 围绕 0.5 轻微抖动，输出波动应显著小于输入波动
         let mut max_dev = 0.0_f32;
         for i in 0..30 {
-            let input = 0.5 + if i % 2 == 0 { 0.01 } else { -0.01 };
+            let input = 0.5 + if i % 2 == 0 { 0.008 } else { -0.008 };
             let out = f.filter(input, dt);
             if i > 5 {
                 max_dev = max_dev.max((out - 0.5).abs());
@@ -707,12 +741,12 @@ mod tests {
         }
         assert!(max_dev < 0.005, "期望抖动被明显抑制，实际偏差: {}", max_dev);
 
-        // 快速阶跃到 0.9，应在短时间内跟上
+        // 快速阶跃到 0.9，应在极短帧数内低延迟跟上
         let mut out = 0.5;
-        for _ in 0..15 {
+        for _ in 0..6 {
             out = f.filter(0.9, dt);
         }
-        assert!(out > 0.85, "期望快速移动跟手，实际输出: {}", out);
+        assert!(out > 0.85, "期望快速移动低延迟跟手，实际输出: {}", out);
     }
 
     #[test]

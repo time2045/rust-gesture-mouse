@@ -1,5 +1,6 @@
 use crate::camera::{list_cameras, CameraDeviceInfo, Webcam};
 use crate::config::{AppConfig, CursorConfig};
+use crate::cursor_overlay::{CursorOverlay, CursorVisualMode};
 use crate::detector::{HandDetection, HandDetector};
 use crate::downloader::{download_missing_models, models_ready, DownloadProgress};
 use crate::gesture::{GestureKind, GestureProcessor, MouseAction};
@@ -67,6 +68,8 @@ struct FrameSnapshot {
     gesture: GestureKind,
     paused: bool,
     pause_progress: f32,
+    cursor_frozen: bool,
+    dragging: bool,
     fps: f32,
 }
 
@@ -75,6 +78,7 @@ struct RuntimeParams {
     flip_horizontal: bool,
     dry_run: bool,
     show_video: bool,
+    fancy_cursor: bool,
     cursor: CursorConfig,
     scroll_sensitivity: f32,
     scroll_invert: bool,
@@ -236,6 +240,7 @@ struct GestureMouseApp {
     config_path: PathBuf,
     dry_run: bool,
     show_video: bool,
+    fancy_cursor: bool,
     show_log_drawer: bool,
     minimize_to_tray: bool,
     allow_close: bool,
@@ -257,6 +262,7 @@ impl GestureMouseApp {
             flip_horizontal: cfg.camera.flip_horizontal,
             dry_run,
             show_video: true,
+            fancy_cursor: true,
             cursor: cfg.cursor.clone(),
             scroll_sensitivity: cfg.gesture.scroll_sensitivity,
             scroll_invert: cfg.gesture.scroll_invert,
@@ -317,6 +323,7 @@ impl GestureMouseApp {
             config_path,
             dry_run,
             show_video: true,
+            fancy_cursor: true,
             show_log_drawer: false,
             minimize_to_tray: tray.is_some(),
             allow_close: false,
@@ -440,6 +447,7 @@ impl GestureMouseApp {
                 flip_horizontal: self.cfg.camera.flip_horizontal,
                 dry_run: self.dry_run,
                 show_video: self.show_video,
+                fancy_cursor: self.fancy_cursor,
                 cursor: self.cfg.cursor.clone(),
                 scroll_sensitivity: self.cfg.gesture.scroll_sensitivity,
                 scroll_invert: self.cfg.gesture.scroll_invert,
@@ -787,6 +795,9 @@ impl eframe::App for GestureMouseApp {
                         changed |= ui
                             .checkbox(&mut self.show_video, "渲染实时摄像头画面")
                             .changed();
+                        changed |= ui
+                            .checkbox(&mut self.fancy_cursor, "炫酷发光手势光标光环")
+                            .changed();
                         if self.tray.is_some() {
                             ui.checkbox(&mut self.minimize_to_tray, "关闭窗口时最小化到系统托盘");
                         }
@@ -829,8 +840,8 @@ impl eframe::App for GestureMouseApp {
                             ui,
                             "快速跟手",
                             &mut self.cfg.cursor.filter_beta,
-                            0.0..=0.15,
-                            "One-Euro Filter beta：越大快速移动延迟越低",
+                            0.0..=60.0,
+                            "One-Euro Filter beta（归一化坐标系）：越大快速挥手越跟手",
                         );
                         changed |= slider_row(
                             ui,
@@ -1267,12 +1278,40 @@ fn render_video_stage(
                         img_rect.min.y + p.y * img_rect.height(),
                     );
                     let (r, color) = match idx {
-                        8 => (5.0, ACCENT_GREEN),
+                        8 => (
+                            5.5,
+                            if snap.dragging {
+                                ACCENT_AMBER
+                            } else if snap.cursor_frozen {
+                                ACCENT_BLUE
+                            } else {
+                                ACCENT_GREEN
+                            },
+                        ),
                         4 | 12 => (4.5, Color32::from_rgb(244, 114, 182)),
                         _ => (3.5, Color32::from_rgb(248, 250, 252)),
                     };
                     painter.circle_filled(center, r + 2.0, color.linear_multiply(0.28));
                     painter.circle_filled(center, r, color);
+                }
+
+                // 预冻结锁定或拖拽时，在拇指(4)与食指(8)之间绘制高亮视觉反馈线
+                if snap.cursor_frozen || snap.dragging {
+                    let p_thumb = Pos2::new(
+                        img_rect.min.x + det.landmarks[4].x * img_rect.width(),
+                        img_rect.min.y + det.landmarks[4].y * img_rect.height(),
+                    );
+                    let p_index = Pos2::new(
+                        img_rect.min.x + det.landmarks[8].x * img_rect.width(),
+                        img_rect.min.y + det.landmarks[8].y * img_rect.height(),
+                    );
+                    let feedback_color = if snap.dragging {
+                        ACCENT_AMBER
+                    } else {
+                        ACCENT_BLUE
+                    };
+                    painter.line_segment([p_thumb, p_index], Stroke::new(3.0, feedback_color));
+                    painter.circle_stroke(p_index, 11.0, Stroke::new(2.0, feedback_color));
                 }
             }
 
@@ -1288,7 +1327,14 @@ fn render_video_stage(
 
         // 左上角半透明悬浮 HUD
         let hud_pos = img_rect.min + Vec2::new(12.0, 12.0);
-        let hud_text = format!("{}  |  {:.0} FPS", gesture_cn_label(gesture), fps);
+        let state_tag = if latest.map(|s| s.dragging).unwrap_or(false) {
+            "拖拽中"
+        } else if latest.map(|s| s.cursor_frozen).unwrap_or(false) {
+            "锁定瞄准"
+        } else {
+            gesture_cn_label(gesture)
+        };
+        let hud_text = format!("{}  |  {:.0} FPS", state_tag, fps);
         let galley = painter.layout_no_wrap(
             hud_text,
             egui::FontId::proportional(12.5),
@@ -1394,6 +1440,12 @@ fn run_worker_loop(
     };
 
     let mut processor = GestureProcessor::new(cfg.cursor.clone(), cfg.gesture.clone());
+    let overlay = CursorOverlay::new();
+    let (screen_w, screen_h) = mouse
+        .as_ref()
+        .map(|m| m.screen_size())
+        .unwrap_or((1920, 1080));
+    let mut last_cursor_px = (screen_w / 2, screen_h / 2);
     let mut frame_seq: u64 = 0;
     let mut fps_frames: u32 = 0;
     let mut fps_timer = Instant::now();
@@ -1461,6 +1513,18 @@ fn run_worker_loop(
                     });
                 }
             }
+            if let MouseAction::Move { x, y } = *action {
+                last_cursor_px = (
+                    (x.clamp(0.0, 1.0) * (screen_w - 1) as f32).round() as i32,
+                    (y.clamp(0.0, 1.0) * (screen_h - 1) as f32).round() as i32,
+                );
+            }
+            if matches!(
+                action,
+                MouseAction::LeftClick | MouseAction::LeftDoubleClick | MouseAction::RightClick
+            ) {
+                overlay.trigger_click_ripple();
+            }
             if !params.dry_run {
                 if let Some(m) = mouse.as_mut() {
                     if let Err(err) = m.execute(action) {
@@ -1470,6 +1534,22 @@ fn run_worker_loop(
                     }
                 }
             }
+        }
+
+        // 更新炫酷发光手势光标光环
+        if params.fancy_cursor && !params.dry_run && !output.paused && detection.is_some() {
+            let mode = if output.dragging {
+                CursorVisualMode::Dragging
+            } else if output.cursor_frozen {
+                CursorVisualMode::Locked
+            } else if output.gesture == GestureKind::Scroll {
+                CursorVisualMode::Scroll
+            } else {
+                CursorVisualMode::Move
+            };
+            overlay.update(true, last_cursor_px.0, last_cursor_px.1, mode);
+        } else {
+            overlay.hide();
         }
 
         fps_frames += 1;
@@ -1499,12 +1579,15 @@ fn run_worker_loop(
                 gesture: output.gesture,
                 paused: output.paused,
                 pause_progress: output.pause_progress,
+                cursor_frozen: output.cursor_frozen,
+                dragging: output.dragging,
                 fps: current_fps,
             });
         }
         ctx.request_repaint();
     }
 
+    overlay.hide();
     if let Some(m) = mouse.as_mut() {
         m.release_all();
     }
