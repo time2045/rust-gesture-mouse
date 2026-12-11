@@ -1,6 +1,6 @@
 [package]
 name = "rust-gesture-mouse"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "基于 Rust 与 ONNX Runtime 的跨平台摄像头手势识别虚拟鼠标"
 repository = "https://github.com/time2045/rust-gesture-mouse"

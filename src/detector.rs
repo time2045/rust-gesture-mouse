@@ -3,6 +3,7 @@ use anyhow::{anyhow, Context, Result};
 use image::{imageops, RgbImage};
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::path::Path;
 
 const PALM_INPUT_SIZE: usize = 192;
@@ -34,6 +35,18 @@ pub struct BoundingBox {
     pub y_max: f32,
 }
 
+/// 带旋转角度的手部裁剪区域（像素坐标系），严格对齐 MediaPipe / OpenCV Zoo 官方流水线
+#[derive(Debug, Clone, Copy)]
+struct RotatedRoi {
+    /// 中心点（原图像素坐标）
+    cx: f32,
+    cy: f32,
+    /// 正方形裁剪边长（像素）
+    size: f32,
+    /// 旋转弧度（将手部旋转为手指竖直朝上）
+    rotation: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct HandDetection {
     pub landmarks: [Point3D; 21],
@@ -50,7 +63,7 @@ struct Anchor {
 
 #[derive(Debug, Clone, Copy)]
 struct PalmCandidate {
-    roi: BoundingBox,
+    roi: RotatedRoi,
     score: f32,
 }
 
@@ -62,50 +75,10 @@ pub struct HandDetector {
     anchors: Vec<Anchor>,
     palm_threshold: f32,
     landmark_threshold: f32,
-    /// 上一帧有效手部 ROI，用于帧间快速跟踪，避免每帧都运行手掌检测
-    tracked_roi: Option<BoundingBox>,
-    /// 连续跟踪丢失帧计数（容忍短暂 3 帧抖动，避免反复重检导致一卡一卡）
+    /// 上一帧有效手部的旋转 ROI（用于帧间快速跟踪，跳过阶段 1）
+    tracked_roi: Option<RotatedRoi>,
+    /// 连续跟踪丢失帧计数
     track_miss_frames: u32,
-}
-
-/// 严格正方形裁剪并填充黑边（越界不压扁手部，保证边缘手势不畸变），返回 (正方形图像, 像素起点x, 像素起点y, 边长)
-fn crop_square_padded(frame: &RgbImage, roi: BoundingBox) -> Option<(RgbImage, f32, f32, f32)> {
-    let fw = frame.width() as f32;
-    let fh = frame.height() as f32;
-    let cx = (roi.x_min + roi.x_max) * 0.5 * fw;
-    let cy = (roi.y_min + roi.y_max) * 0.5 * fh;
-    let side = ((roi.x_max - roi.x_min) * fw)
-        .max((roi.y_max - roi.y_min) * fh)
-        .max(48.0);
-    let side_u32 = side.round().max(16.0) as u32;
-    let x0 = (cx - side * 0.5).round() as i32;
-    let y0 = (cy - side * 0.5).round() as i32;
-
-    let mut square = RgbImage::new(side_u32, side_u32);
-    let src_x0 = x0.max(0);
-    let src_y0 = y0.max(0);
-    let src_x1 = (x0 + side_u32 as i32).min(frame.width() as i32);
-    let src_y1 = (y0 + side_u32 as i32).min(frame.height() as i32);
-
-    if src_x1 <= src_x0 || src_y1 <= src_y0 {
-        return None;
-    }
-
-    let copy_w = (src_x1 - src_x0) as usize;
-    let dst_x0 = (src_x0 - x0) as usize;
-    let dst_y0 = (src_y0 - y0) as usize;
-    let src_stride = frame.width() as usize * 3;
-    let dst_stride = side_u32 as usize * 3;
-    let src_raw = frame.as_raw();
-    let dst_raw = square.as_mut();
-
-    for row in 0..(src_y1 - src_y0) as usize {
-        let s_off = (src_y0 as usize + row) * src_stride + src_x0 as usize * 3;
-        let d_off = (dst_y0 + row) * dst_stride + dst_x0 * 3;
-        dst_raw[d_off..d_off + copy_w * 3].copy_from_slice(&src_raw[s_off..s_off + copy_w * 3]);
-    }
-
-    Some((square, x0 as f32, y0 as f32, side_u32 as f32))
 }
 
 impl HandDetector {
@@ -115,13 +88,13 @@ impl HandDetector {
 
         if !palm_path.exists() {
             return Err(anyhow!(
-                "未找到手掌检测模型: {}。请先运行 scripts/download_models.ps1 或 scripts/download_models.sh 下载模型。",
+                "未找到手掌检测模型: {}。请先运行下载脚本或在界面点击一键下载。",
                 palm_path.display()
             ));
         }
         if !landmark_path.exists() {
             return Err(anyhow!(
-                "未找到手部关键点模型: {}。请先运行 scripts/download_models.ps1 或 scripts/download_models.sh 下载模型。",
+                "未找到手部关键点模型: {}。请先运行下载脚本或在界面点击一键下载。",
                 landmark_path.display()
             ));
         }
@@ -147,7 +120,6 @@ impl HandDetector {
         })
     }
 
-    /// 返回模型输入输出张量摘要，便于在界面日志中排查模型兼容问题
     pub fn model_summary(&self) -> String {
         let fmt_ios = |ios: &[ort::session::Output]| -> String {
             ios.iter()
@@ -164,34 +136,36 @@ impl HandDetector {
         )
     }
 
-    /// 对一帧 RGB 图像执行手部检测与 21 关键点推理
+    /// 对一帧 RGB 图像执行手部检测与 21 关键点推理（带旋转对齐与帧间跟踪）
     pub fn detect(&mut self, frame: &RgbImage) -> Result<Option<HandDetection>> {
-        // 1. 优先复用上一帧跟踪到的 ROI，减少约 50% 推理开销，并对跟踪框做 EMA 平滑防抖
+        // 1. 优先复用上一帧跟踪到的旋转 ROI，避免每帧都运行手掌检测
         if let Some(roi) = self.tracked_roi {
             if let Some(hand) = self.run_landmark_on_roi(frame, roi)? {
-                let next_roi = roi_from_landmarks(&hand.landmarks, frame.width(), frame.height());
-                self.tracked_roi = Some(lerp_roi(roi, next_roi, 0.55));
+                let next_roi = rotated_roi_from_landmarks(&hand.landmarks, frame.width(), frame.height());
+                self.tracked_roi = Some(lerp_rotated_roi(roi, next_roi, 0.6));
                 self.track_miss_frames = 0;
                 return Ok(Some(hand));
             }
             self.track_miss_frames += 1;
-            // 短暂丢帧时先放大搜索框重试，超过 3 帧再清空回退全图手掌检测，消除一卡一卡
-            if self.track_miss_frames <= 3 {
-                self.tracked_roi = Some(expand_roi(roi, 1.15));
+            if self.track_miss_frames <= 2 {
+                self.tracked_roi = Some(RotatedRoi {
+                    size: roi.size * 1.15,
+                    ..roi
+                });
             } else {
                 self.tracked_roi = None;
                 self.track_miss_frames = 0;
             }
         }
 
-        // 2. 跟踪丢失时运行阶段一：手掌检测
+        // 2. 跟踪丢失时运行阶段一：手掌检测（输出带旋转角度的 ROI）
         let Some(palm_roi) = self.run_palm_detection(frame)? else {
             return Ok(None);
         };
 
-        // 3. 运行阶段二：21 关键点推理
+        // 3. 运行阶段二：旋转对齐裁剪 + 21 关键点推理
         if let Some(hand) = self.run_landmark_on_roi(frame, palm_roi)? {
-            self.tracked_roi = Some(roi_from_landmarks(
+            self.tracked_roi = Some(rotated_roi_from_landmarks(
                 &hand.landmarks,
                 frame.width(),
                 frame.height(),
@@ -203,7 +177,7 @@ impl HandDetector {
         Ok(None)
     }
 
-    fn run_palm_detection(&mut self, frame: &RgbImage) -> Result<Option<BoundingBox>> {
+    fn run_palm_detection(&mut self, frame: &RgbImage) -> Result<Option<RotatedRoi>> {
         let (letterboxed, scale, pad_x, pad_y) = letterbox_square(frame, PALM_INPUT_SIZE as u32);
         let input_tensor = image_to_tensor(&letterboxed, self.palm_layout)?;
         let outputs = self.palm_session.run(ort::inputs![input_tensor])?;
@@ -229,8 +203,10 @@ impl HandDetector {
         let scores =
             scores.ok_or_else(|| anyhow!("手掌检测模型输出缺少置信度张量 ([1, 2016, 1])"))?;
 
-        let mut candidates = Vec::new();
+        let mut best: Option<PalmCandidate> = None;
         let inv_size = 1.0 / PALM_INPUT_SIZE as f32;
+        let to_orig_px_x = |nx: f32| -> f32 { (nx * PALM_INPUT_SIZE as f32 - pad_x) / scale };
+        let to_orig_px_y = |ny: f32| -> f32 { (ny * PALM_INPUT_SIZE as f32 - pad_y) / scale };
 
         for (i, anchor) in self.anchors.iter().enumerate() {
             if i >= scores.len() || (i + 1) * 18 > regressors.len() {
@@ -240,82 +216,69 @@ impl HandDetector {
             if score < self.palm_threshold {
                 continue;
             }
+            if best.is_some_and(|b| score <= b.score) {
+                continue;
+            }
 
             let base = i * 18;
-            let cx = anchor.cx + regressors[base] * inv_size;
-            let cy = anchor.cy + regressors[base + 1] * inv_size;
-            let w = (regressors[base + 2] * inv_size).abs();
-            let h = (regressors[base + 3] * inv_size).abs();
+            let cx_n = anchor.cx + regressors[base] * inv_size;
+            let cy_n = anchor.cy + regressors[base + 1] * inv_size;
+            let w_n = (regressors[base + 2] * inv_size).abs();
+            let h_n = (regressors[base + 3] * inv_size).abs();
 
-            // MediaPipe 手掌框偏向掌心下部，向手指方向上移并放大为手部正方形 ROI，确保伸出单食指时指尖完整入框
-            let shift_y = -0.45 * h;
-            let box_size = w.max(h) * 2.8;
-            let roi_cx = cx;
-            let roi_cy = cy + shift_y;
+            // 严格对齐 opencv_zoo mp_handpose.py：
+            // 关键点 0 = 手腕中心 (PALM_BASE)，关键点 2 = 中指指根 (MIDDLE_FINGER_BASE)
+            let kp0_x = to_orig_px_x(anchor.cx + regressors[base + 4] * inv_size);
+            let kp0_y = to_orig_px_y(anchor.cy + regressors[base + 5] * inv_size);
+            let kp2_x = to_orig_px_x(anchor.cx + regressors[base + 8] * inv_size);
+            let kp2_y = to_orig_px_y(anchor.cy + regressors[base + 9] * inv_size);
 
-            // 从 letterbox 坐标系还原回原图归一化坐标系
-            let fw = frame.width() as f32;
-            let fh = frame.height() as f32;
-            let to_orig_x = |nx: f32| -> f32 {
-                ((nx * PALM_INPUT_SIZE as f32 - pad_x) / scale / fw).clamp(0.0, 1.0)
-            };
-            let to_orig_y = |ny: f32| -> f32 {
-                ((ny * PALM_INPUT_SIZE as f32 - pad_y) / scale / fh).clamp(0.0, 1.0)
-            };
+            // 计算手部朝向角度，使手掌旋转后手指竖直朝上（-Y 方向）
+            let rotation = normalize_angle(FRAC_PI_2 - (kp0_y - kp2_y).atan2(kp2_x - kp0_x));
 
-            let x_min = to_orig_x(roi_cx - box_size * 0.5);
-            let y_min = to_orig_y(roi_cy - box_size * 0.5);
-            let x_max = to_orig_x(roi_cx + box_size * 0.5);
-            let y_max = to_orig_y(roi_cy + box_size * 0.5);
+            let palm_cx = to_orig_px_x(cx_n);
+            let palm_cy = to_orig_px_y(cy_n);
+            let palm_w = w_n * PALM_INPUT_SIZE as f32 / scale;
+            let palm_h = h_n * PALM_INPUT_SIZE as f32 / scale;
+            let palm_size = palm_w.max(palm_h).max(24.0);
 
-            if x_max - x_min > 0.04 && y_max - y_min > 0.04 {
-                candidates.push(PalmCandidate {
-                    roi: BoundingBox {
-                        x_min,
-                        y_min,
-                        x_max,
-                        y_max,
-                    },
-                    score,
-                });
-            }
+            // 沿手掌朝向（手指方向）前移 0.45 倍手掌长度，并按官方 2.9 倍放大覆盖整只手与指尖
+            let shift = -0.45 * palm_size;
+            let (sin_r, cos_r) = rotation.sin_cos();
+            let roi_cx = palm_cx - shift * sin_r;
+            let roi_cy = palm_cy + shift * cos_r;
+            let roi_size = (palm_size * 2.9).max(96.0);
+
+            best = Some(PalmCandidate {
+                roi: RotatedRoi {
+                    cx: roi_cx,
+                    cy: roi_cy,
+                    size: roi_size,
+                    rotation,
+                },
+                score,
+            });
         }
 
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-
-        // 按置信度降序并执行简单 NMS，取最佳单手目标
-        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let best = candidates[0].roi;
-        Ok(Some(make_square_roi(best, frame.width(), frame.height())))
+        Ok(best.map(|b| b.roi))
     }
 
     fn run_landmark_on_roi(
         &mut self,
         frame: &RgbImage,
-        roi: BoundingBox,
+        roi: RotatedRoi,
     ) -> Result<Option<HandDetection>> {
-        let fw = frame.width() as f32;
-        let fh = frame.height() as f32;
-
-        let Some((cropped, origin_x, origin_y, side)) = crop_square_padded(frame, roi) else {
+        if roi.size < 24.0 {
             return Ok(None);
-        };
+        }
 
-        // Nearest 缩放在 224x224 手部模型上几乎无精度损失，但纯 Rust CPU 速度提升 3~4 倍
-        let resized = imageops::resize(
-            &cropped,
-            LANDMARK_INPUT_SIZE as u32,
-            LANDMARK_INPUT_SIZE as u32,
-            imageops::FilterType::Nearest,
-        );
-
-        let input_tensor = image_to_tensor(&resized, self.landmark_layout)?;
+        // 一步完成旋转对齐 + 裁剪 + 缩放到 224x224（极速逆仿射采样，零中间大图分配）
+        let aligned = warp_rotated_square(frame, roi, LANDMARK_INPUT_SIZE as u32);
+        let input_tensor = image_to_tensor(&aligned, self.landmark_layout)?;
         let outputs = self.landmark_session.run(ort::inputs![input_tensor])?;
 
-        // 精准区分图像平面 21 关键点 (landmarks, 值域 [0..224]) 与 3D 世界坐标 (world_landmarks, 值域 [-0.1..0.1])
-        // 以及精准区分手部存在置信度 (conf/score/Identity_1) 与左右手分数 (handedness/Identity_2，避免左手 0.05 被误当成置信度丢弃！)
+        // 精准区分图像平面 21 关键点 (landmarks, 值域 [0..224]) 与 3D 世界坐标 (world_landmarks)
+        // 以及手部存在置信度 (conf/Identity_1) 与左右手分数 (handedness/Identity_2)
         let mut raw_landmarks: Option<Vec<f32>> = None;
         let mut fallback_landmarks: Option<Vec<f32>> = None;
         let mut named_score: Option<f32> = None;
@@ -326,7 +289,6 @@ impl HandDetector {
             if let Ok((_, data)) = value.try_extract_tensor::<f32>() {
                 if data.len() == 63 {
                     let max_abs = data.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-                    // 优先选择非 world 且坐标值域在像素空间的张量
                     if !lower.contains("world") && (max_abs > 1.5 || raw_landmarks.is_none()) {
                         raw_landmarks = Some(data.to_vec());
                     } else if fallback_landmarks.is_none() {
@@ -348,7 +310,6 @@ impl HandDetector {
             .or(fallback_landmarks)
             .ok_or_else(|| anyhow!("手部关键点模型缺少 21x3 关键点输出"))?;
 
-        // 若输出名匿名（如 Identity_1 / Identity_2），优先取第一个非 handedness 标量；若仍有多个，避免误选左手 0.0x
         let score = named_score.unwrap_or_else(|| {
             if let Some((_, p)) = scalar_outputs.iter().find(|(n, _)| n.ends_with("_1")) {
                 *p
@@ -362,7 +323,7 @@ impl HandDetector {
             return Ok(None);
         }
 
-        // 兼容模型输出像素坐标 [0, 224] 与归一化坐标 [0, 1]
+        // 兼容输出像素坐标 [0, 224] 与归一化坐标 [0, 1]
         let max_xy = raw_landmarks
             .chunks_exact(3)
             .map(|c| c[0].abs().max(c[1].abs()))
@@ -373,33 +334,162 @@ impl HandDetector {
             1.0
         };
 
+        let fw = frame.width().max(1) as f32;
+        let fh = frame.height().max(1) as f32;
+        let (sin_r, cos_r) = roi.rotation.sin_cos();
+
         let mut landmarks = [Point3D {
             x: 0.0,
             y: 0.0,
             z: 0.0,
         }; 21];
+        let mut x_min = 1.0_f32;
+        let mut y_min = 1.0_f32;
+        let mut x_max = 0.0_f32;
+        let mut y_max = 0.0_f32;
 
         for (i, chunk) in raw_landmarks.chunks_exact(3).enumerate() {
-            let lx = (chunk[0] * coord_scale).clamp(0.0, 1.0);
-            let ly = (chunk[1] * coord_scale).clamp(0.0, 1.0);
+            // 相对 224x224 中心的局部像素偏移
+            let lx = (chunk[0] * coord_scale - 0.5) * roi.size;
+            let ly = (chunk[1] * coord_scale - 0.5) * roi.size;
             let lz = chunk[2] * coord_scale;
 
-            // 映射回原图归一化坐标系
-            let gx = (origin_x + lx * side) / fw;
-            let gy = (origin_y + ly * side) / fh;
+            // 逆旋转映射回原图像素坐标
+            let orig_x = roi.cx + lx * cos_r - ly * sin_r;
+            let orig_y = roi.cy + lx * sin_r + ly * cos_r;
+
+            let nx = (orig_x / fw).clamp(0.0, 1.0);
+            let ny = (orig_y / fh).clamp(0.0, 1.0);
             landmarks[i] = Point3D {
-                x: gx.clamp(0.0, 1.0),
-                y: gy.clamp(0.0, 1.0),
+                x: nx,
+                y: ny,
                 z: lz,
             };
+
+            x_min = x_min.min(nx);
+            y_min = y_min.min(ny);
+            x_max = x_max.max(nx);
+            y_max = y_max.max(ny);
         }
 
         Ok(Some(HandDetection {
             landmarks,
             score,
-            roi,
+            roi: BoundingBox {
+                x_min,
+                y_min,
+                x_max,
+                y_max,
+            },
         }))
     }
+}
+
+/// 一步完成旋转对齐裁剪 + 缩放到 target x target（纯 Rust 逆仿射最近邻采样，极快且越界自动补黑）
+fn warp_rotated_square(frame: &RgbImage, roi: RotatedRoi, target: u32) -> RgbImage {
+    let fw = frame.width() as i32;
+    let fh = frame.height() as i32;
+    let src = frame.as_raw();
+    let stride = frame.width() as usize * 3;
+
+    let t = target as usize;
+    let mut out = vec![0u8; t * t * 3];
+    let (sin_r, cos_r) = roi.rotation.sin_cos();
+    let step = roi.size / target as f32;
+    let half_t = target as f32 * 0.5;
+
+    for dy in 0..t {
+        let ly = (dy as f32 + 0.5 - half_t) * step;
+        let row_cx = roi.cx - ly * sin_r;
+        let row_cy = roi.cy + ly * cos_r;
+        let out_row = dy * t * 3;
+
+        for dx in 0..t {
+            let lx = (dx as f32 + 0.5 - half_t) * step;
+            let sx = (row_cx + lx * cos_r).round() as i32;
+            let sy = (row_cy + lx * sin_r).round() as i32;
+
+            if sx >= 0 && sx < fw && sy >= 0 && sy < fh {
+                let s_idx = sy as usize * stride + sx as usize * 3;
+                let d_idx = out_row + dx * 3;
+                out[d_idx] = src[s_idx];
+                out[d_idx + 1] = src[s_idx + 1];
+                out[d_idx + 2] = src[s_idx + 2];
+            }
+        }
+    }
+
+    RgbImage::from_raw(target, target, out).expect("warp_rotated_square 尺寸固定有效")
+}
+
+/// 基于上一帧 21 关键点生成下一帧的旋转跟踪 ROI（对齐 MediaPipe 官方 HAND_BOX_ENLARGE = 1.85）
+fn rotated_roi_from_landmarks(landmarks: &[Point3D; 21], frame_w: u32, frame_h: u32) -> RotatedRoi {
+    let fw = frame_w.max(1) as f32;
+    let fh = frame_h.max(1) as f32;
+
+    // 手腕(0) -> 中指指根(9) 决定手部朝向
+    let w_x = landmarks[0].x * fw;
+    let w_y = landmarks[0].y * fh;
+    let m_x = landmarks[9].x * fw;
+    let m_y = landmarks[9].y * fh;
+    let rotation = normalize_angle(FRAC_PI_2 - (w_y - m_y).atan2(m_x - w_x));
+
+    // 在旋转对齐后的局部坐标系中求 21 点精确包围盒
+    let (sin_r, cos_r) = rotation.sin_cos();
+    let mut min_lx = f32::INFINITY;
+    let mut max_lx = f32::NEG_INFINITY;
+    let mut min_ly = f32::INFINITY;
+    let mut max_ly = f32::NEG_INFINITY;
+
+    for p in landmarks {
+        let px = p.x * fw;
+        let py = p.y * fh;
+        let lx = px * cos_r + py * sin_r;
+        let ly = -px * sin_r + py * cos_r;
+        min_lx = min_lx.min(lx);
+        max_lx = max_lx.max(lx);
+        min_ly = min_ly.min(ly);
+        max_ly = max_ly.max(ly);
+    }
+
+    let box_w = max_lx - min_lx;
+    let box_h = max_ly - min_ly;
+    let center_lx = (min_lx + max_lx) * 0.5;
+    let center_ly = (min_ly + max_ly) * 0.5 - 0.08 * box_h;
+
+    let cx = center_lx * cos_r - center_ly * sin_r;
+    let cy = center_lx * sin_r + center_ly * cos_r;
+    let size = (box_w.max(box_h) * 1.85).max(96.0);
+
+    RotatedRoi {
+        cx,
+        cy,
+        size,
+        rotation,
+    }
+}
+
+fn lerp_rotated_roi(a: RotatedRoi, b: RotatedRoi, alpha: f32) -> RotatedRoi {
+    let t = alpha.clamp(0.0, 1.0);
+    let diff_r = normalize_angle(b.rotation - a.rotation);
+    RotatedRoi {
+        cx: a.cx + (b.cx - a.cx) * t,
+        cy: a.cy + (b.cy - a.cy) * t,
+        size: a.size + (b.size - a.size) * t,
+        rotation: normalize_angle(a.rotation + diff_r * t),
+    }
+}
+
+#[inline]
+fn normalize_angle(angle: f32) -> f32 {
+    let mut a = angle;
+    while a > std::f32::consts::PI {
+        a -= TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += TAU;
+    }
+    a
 }
 
 fn build_session(path: &Path, intra_threads: usize) -> Result<Session> {
@@ -489,73 +579,6 @@ fn generate_blazepalm_anchors() -> Vec<Anchor> {
         }
     }
     anchors
-}
-
-/// 基于 21 个关键点生成下一帧的正方形跟踪 ROI
-fn roi_from_landmarks(landmarks: &[Point3D; 21], frame_w: u32, frame_h: u32) -> BoundingBox {
-    let mut x_min = 1.0_f32;
-    let mut y_min = 1.0_f32;
-    let mut x_max = 0.0_f32;
-    let mut y_max = 0.0_f32;
-
-    for p in landmarks {
-        x_min = x_min.min(p.x);
-        y_min = y_min.min(p.y);
-        x_max = x_max.max(p.x);
-        y_max = y_max.max(p.y);
-    }
-
-    let raw = BoundingBox {
-        x_min,
-        y_min,
-        x_max,
-        y_max,
-    };
-    let expanded = expand_roi(raw, 1.45);
-    make_square_roi(expanded, frame_w, frame_h)
-}
-
-fn expand_roi(b: BoundingBox, factor: f32) -> BoundingBox {
-    let cx = (b.x_min + b.x_max) * 0.5;
-    let cy = (b.y_min + b.y_max) * 0.5;
-    let half_w = (b.x_max - b.x_min) * 0.5 * factor;
-    let half_h = (b.y_max - b.y_min) * 0.5 * factor;
-    BoundingBox {
-        x_min: (cx - half_w).clamp(0.0, 1.0),
-        y_min: (cy - half_h).clamp(0.0, 1.0),
-        x_max: (cx + half_w).clamp(0.0, 1.0),
-        y_max: (cy + half_h).clamp(0.0, 1.0),
-    }
-}
-
-/// 在像素空间中将 ROI 规整为正方形，避免缩放裁剪时手部变形
-fn make_square_roi(b: BoundingBox, frame_w: u32, frame_h: u32) -> BoundingBox {
-    let fw = frame_w.max(1) as f32;
-    let fh = frame_h.max(1) as f32;
-    let cx = (b.x_min + b.x_max) * 0.5 * fw;
-    let cy = (b.y_min + b.y_max) * 0.5 * fh;
-    let side = ((b.x_max - b.x_min) * fw)
-        .max((b.y_max - b.y_min) * fh)
-        .max(64.0);
-    let half = side * 0.5;
-
-    BoundingBox {
-        x_min: ((cx - half) / fw).clamp(0.0, 1.0),
-        y_min: ((cy - half) / fh).clamp(0.0, 1.0),
-        x_max: ((cx + half) / fw).clamp(0.0, 1.0),
-        y_max: ((cy + half) / fh).clamp(0.0, 1.0),
-    }
-}
-
-#[inline]
-fn lerp_roi(a: BoundingBox, b: BoundingBox, alpha: f32) -> BoundingBox {
-    let t = alpha.clamp(0.0, 1.0);
-    BoundingBox {
-        x_min: a.x_min + (b.x_min - a.x_min) * t,
-        y_min: a.y_min + (b.y_min - a.y_min) * t,
-        x_max: a.x_max + (b.x_max - a.x_max) * t,
-        y_max: a.y_max + (b.y_max - a.y_max) * t,
-    }
 }
 
 #[inline]

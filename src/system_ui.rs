@@ -221,3 +221,26 @@ mod tray_impl {
 }
 
 pub use tray_impl::SystemTray;
+
+/// 使用原生 Win32 API 同步显示并置顶主窗口（彻底绕过窗口隐藏后 winit/egui 队列休眠的问题）
+#[cfg(target_os = "windows")]
+pub fn show_main_window_native(title: &str) {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let mut wide: Vec<u16> = title.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        let hwnd = FindWindowW(null(), wide.as_ptr());
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_SHOW);
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn show_main_window_native(_title: &str) {}

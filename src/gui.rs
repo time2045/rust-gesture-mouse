@@ -6,7 +6,8 @@ use crate::downloader::{download_missing_models, models_ready, DownloadProgress}
 use crate::gesture::{GestureKind, GestureProcessor, MouseAction};
 use crate::mouse::MouseController;
 use crate::system_ui::{
-    generate_app_icon_rgba, poll_hotkey_toggled, GlobalPauseHotkey, SystemTray, TrayAction,
+    generate_app_icon_rgba, poll_hotkey_toggled, show_main_window_native, GlobalPauseHotkey,
+    SystemTray, TrayAction,
 };
 use anyhow::Result;
 use eframe::egui::{
@@ -339,6 +340,8 @@ impl GestureMouseApp {
                         while let Some(action) = poller.poll_event() {
                             match action {
                                 TrayAction::ShowWindow => {
+                                    // 先调用 Win32 原生 ShowWindow + SetForegroundWindow 强行唤醒（不依赖 egui 休眠队列）
+                                    show_main_window_native("Rust Gesture Mouse");
                                     ctx_bg.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                                     ctx_bg.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                                     ctx_bg.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -355,9 +358,10 @@ impl GestureMouseApp {
                                 TrayAction::Quit => {
                                     allow_close_bg.store(true, Ordering::SeqCst);
                                     stop_bg.store(true, Ordering::SeqCst);
-                                    ctx_bg.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                                    ctx_bg.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    ctx_bg.request_repaint();
+                                    alive.store(false, Ordering::SeqCst);
+                                    // 等待后台推理线程安全释放鼠标键并隐藏悬浮光环后直接退出进程，彻底杜绝假死
+                                    thread::sleep(Duration::from_millis(120));
+                                    std::process::exit(0);
                                 }
                             }
                         }
@@ -375,7 +379,7 @@ impl GestureMouseApp {
             show_video: true,
             fancy_cursor: true,
             show_log_drawer: false,
-            minimize_to_tray: tray.is_some(),
+            minimize_to_tray: false,
             allow_close,
             cameras,
             shared,
