@@ -5,7 +5,9 @@ use crate::detector::{HandDetection, HandDetector};
 use crate::downloader::{download_missing_models, models_ready, DownloadProgress};
 use crate::gesture::{GestureKind, GestureProcessor, MouseAction};
 use crate::mouse::MouseController;
-use crate::system_ui::{generate_app_icon_rgba, GlobalPauseHotkey, SystemTray, TrayAction};
+use crate::system_ui::{
+    generate_app_icon_rgba, poll_hotkey_toggled, GlobalPauseHotkey, SystemTray, TrayAction,
+};
 use anyhow::Result;
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, TextureHandle,
@@ -243,7 +245,7 @@ struct GestureMouseApp {
     fancy_cursor: bool,
     show_log_drawer: bool,
     minimize_to_tray: bool,
-    allow_close: bool,
+    allow_close: Arc<AtomicBool>,
     cameras: Vec<CameraDeviceInfo>,
     shared: Arc<Mutex<SharedState>>,
     stop_flag: Arc<AtomicBool>,
@@ -252,7 +254,7 @@ struct GestureMouseApp {
     video_texture: Option<TextureHandle>,
     last_uploaded_seq: u64,
     auto_started: bool,
-    hotkey: Option<GlobalPauseHotkey>,
+    _hotkey: Option<GlobalPauseHotkey>,
     tray: Option<SystemTray>,
 }
 
@@ -306,14 +308,62 @@ impl GestureMouseApp {
         }
 
         let app_alive = Arc::new(AtomicBool::new(true));
-        // 即使窗口最小化到系统托盘不可见时，也保持每 100ms 轻轻唤醒一次事件循环处理热键与托盘菜单
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let allow_close = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(init_state));
+
+        // 独立后台线程直接监听托盘菜单、托盘双击与全局快捷键：
+        // 即使窗口隐藏(Visible=false)导致 egui update() 休眠，也能毫秒级响应显示/暂停/退出！
         {
             let alive = Arc::clone(&app_alive);
+            let stop_bg = Arc::clone(&stop_flag);
+            let allow_close_bg = Arc::clone(&allow_close);
+            let shared_bg = Arc::clone(&shared);
             let ctx_bg = ctx.clone();
+            let hotkey_id = hotkey.as_ref().map(|h| h.id());
+            let tray_poller = tray.as_ref().map(|t| t.poller());
+
             thread::spawn(move || {
                 while alive.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(100));
-                    ctx_bg.request_repaint();
+                    if let Some(hk_id) = hotkey_id {
+                        if poll_hotkey_toggled(hk_id) {
+                            if let Ok(mut s) = shared_bg.lock() {
+                                let cur_paused = s.latest.as_ref().map(|l| l.paused).unwrap_or(false);
+                                s.pause_override = Some(!cur_paused);
+                            }
+                            ctx_bg.request_repaint();
+                        }
+                    }
+
+                    if let Some(poller) = &tray_poller {
+                        while let Some(action) = poller.poll_event() {
+                            match action {
+                                TrayAction::ShowWindow => {
+                                    ctx_bg.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                    ctx_bg.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                                    ctx_bg.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                    ctx_bg.request_repaint();
+                                }
+                                TrayAction::TogglePause => {
+                                    if let Ok(mut s) = shared_bg.lock() {
+                                        let cur_paused =
+                                            s.latest.as_ref().map(|l| l.paused).unwrap_or(false);
+                                        s.pause_override = Some(!cur_paused);
+                                    }
+                                    ctx_bg.request_repaint();
+                                }
+                                TrayAction::Quit => {
+                                    allow_close_bg.store(true, Ordering::SeqCst);
+                                    stop_bg.store(true, Ordering::SeqCst);
+                                    ctx_bg.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                    ctx_bg.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    ctx_bg.request_repaint();
+                                }
+                            }
+                        }
+                    }
+
+                    thread::sleep(Duration::from_millis(50));
                 }
             });
         }
@@ -326,16 +376,16 @@ impl GestureMouseApp {
             fancy_cursor: true,
             show_log_drawer: false,
             minimize_to_tray: tray.is_some(),
-            allow_close: false,
+            allow_close,
             cameras,
-            shared: Arc::new(Mutex::new(init_state)),
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            shared,
+            stop_flag,
             app_alive,
             worker_handle: None,
             video_texture: None,
             last_uploaded_seq: 0,
             auto_started: false,
-            hotkey,
+            _hotkey: hotkey,
             tray,
         }
     }
@@ -477,50 +527,16 @@ impl eframe::App for GestureMouseApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.reap_finished_worker();
 
-        // 响应全局快捷键 Ctrl+Alt+P（暂停/恢复接管）
-        if let Some(hk) = &self.hotkey {
-            if hk.poll_toggled() {
-                if let Ok(mut s) = self.shared.lock() {
-                    let cur_paused = s.latest.as_ref().map(|l| l.paused).unwrap_or(false);
-                    s.pause_override = Some(!cur_paused);
-                }
-            }
-        }
-
-        // 响应系统托盘事件（显示窗口 / 暂停恢复 / 退出）
-        let mut tray_actions = Vec::new();
-        if let Some(tray) = &self.tray {
-            while let Some(action) = tray.poll_event() {
-                tray_actions.push(action);
-            }
-        }
-        for action in tray_actions {
-            match action {
-                TrayAction::ShowWindow => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayAction::TogglePause => {
-                    if let Ok(mut s) = self.shared.lock() {
-                        let cur_paused = s.latest.as_ref().map(|l| l.paused).unwrap_or(false);
-                        s.pause_override = Some(!cur_paused);
-                    }
-                }
-                TrayAction::Quit => {
-                    self.allow_close = true;
-                    self.stop_worker();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
-
-        // 拦截窗口关闭按钮：若启用了托盘最小化，则隐藏到托盘继续运行
+        // 拦截窗口关闭按钮：若启用了托盘最小化且非托盘菜单触发退出，则隐藏到托盘继续运行
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.tray.is_some() && self.minimize_to_tray && !self.allow_close {
+            if self.tray.is_some()
+                && self.minimize_to_tray
+                && !self.allow_close.load(Ordering::SeqCst)
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 if let Ok(mut s) = self.shared.lock() {
-                    s.push_log("已最小化到系统托盘后台运行（双击托盘图标可重新打开）。");
+                    s.push_log("已最小化到系统托盘后台运行（双击或右键托盘图标可恢复/退出）。");
                 }
             }
         }
@@ -1420,7 +1436,7 @@ fn run_worker_loop(
         }
     };
     if let Ok(mut s) = shared.lock() {
-        s.push_log("ONNX 模型加载完成，开始实时手势识别。");
+        s.push_log(format!("ONNX 模型加载完成: {}", detector.model_summary()));
     }
 
     let mut mouse = match MouseController::new() {

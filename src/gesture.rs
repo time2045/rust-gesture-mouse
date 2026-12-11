@@ -489,12 +489,8 @@ impl GestureProcessor {
             return GestureKind::Scroll;
         }
 
-        // 优先级 5：只要食指自然伸直（不强迫其他手指死死握拳），即可丝滑移动光标
-        if index_ext {
-            return GestureKind::Move;
-        }
-
-        GestureKind::None
+        // 优先级 5：只要检测到有效手部且不是上述功能手势，默认平滑跟随食指指尖移动（极简自然，不强迫握拳）
+        GestureKind::Move
     }
 
     fn update_debounce(&mut self, raw: GestureKind) -> GestureKind {

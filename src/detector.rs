@@ -64,6 +64,8 @@ pub struct HandDetector {
     landmark_threshold: f32,
     /// 上一帧有效手部 ROI，用于帧间快速跟踪，避免每帧都运行手掌检测
     tracked_roi: Option<BoundingBox>,
+    /// 连续跟踪丢失帧计数（容忍短暂 3 帧抖动，避免反复重检导致一卡一卡）
+    track_miss_frames: u32,
 }
 
 /// 严格正方形裁剪并填充黑边（越界不压扁手部，保证边缘手势不畸变），返回 (正方形图像, 像素起点x, 像素起点y, 边长)
@@ -141,7 +143,25 @@ impl HandDetector {
             palm_threshold: cfg.palm_score_threshold,
             landmark_threshold: cfg.landmark_score_threshold,
             tracked_roi: None,
+            track_miss_frames: 0,
         })
+    }
+
+    /// 返回模型输入输出张量摘要，便于在界面日志中排查模型兼容问题
+    pub fn model_summary(&self) -> String {
+        let fmt_ios = |ios: &[ort::session::Output]| -> String {
+            ios.iter()
+                .map(|o| format!("{}:{:?}", o.name, o.output_type.tensor_shape()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "Palm[{:?}] out({}) | Landmark[{:?}] out({})",
+            self.palm_layout,
+            fmt_ios(&self.palm_session.outputs),
+            self.landmark_layout,
+            fmt_ios(&self.landmark_session.outputs)
+        )
     }
 
     /// 对一帧 RGB 图像执行手部检测与 21 关键点推理
@@ -151,9 +171,17 @@ impl HandDetector {
             if let Some(hand) = self.run_landmark_on_roi(frame, roi)? {
                 let next_roi = roi_from_landmarks(&hand.landmarks, frame.width(), frame.height());
                 self.tracked_roi = Some(lerp_roi(roi, next_roi, 0.55));
+                self.track_miss_frames = 0;
                 return Ok(Some(hand));
             }
-            self.tracked_roi = None;
+            self.track_miss_frames += 1;
+            // 短暂丢帧时先放大搜索框重试，超过 3 帧再清空回退全图手掌检测，消除一卡一卡
+            if self.track_miss_frames <= 3 {
+                self.tracked_roi = Some(expand_roi(roi, 1.15));
+            } else {
+                self.tracked_roi = None;
+                self.track_miss_frames = 0;
+            }
         }
 
         // 2. 跟踪丢失时运行阶段一：手掌检测
@@ -163,7 +191,12 @@ impl HandDetector {
 
         // 3. 运行阶段二：21 关键点推理
         if let Some(hand) = self.run_landmark_on_roi(frame, palm_roi)? {
-            self.tracked_roi = Some(roi_from_landmarks(&hand.landmarks, frame.width(), frame.height()));
+            self.tracked_roi = Some(roi_from_landmarks(
+                &hand.landmarks,
+                frame.width(),
+                frame.height(),
+            ));
+            self.track_miss_frames = 0;
             return Ok(Some(hand));
         }
 
@@ -214,9 +247,9 @@ impl HandDetector {
             let w = (regressors[base + 2] * inv_size).abs();
             let h = (regressors[base + 3] * inv_size).abs();
 
-            // MediaPipe 手掌框通常偏向掌心下部，向手指方向上移并放大为手部正方形 ROI
-            let shift_y = -0.35 * h;
-            let box_size = w.max(h) * 2.5;
+            // MediaPipe 手掌框偏向掌心下部，向手指方向上移并放大为手部正方形 ROI，确保伸出单食指时指尖完整入框
+            let shift_y = -0.45 * h;
+            let box_size = w.max(h) * 2.8;
             let roi_cx = cx;
             let roi_cy = cy + shift_y;
 
@@ -281,24 +314,50 @@ impl HandDetector {
         let input_tensor = image_to_tensor(&resized, self.landmark_layout)?;
         let outputs = self.landmark_session.run(ort::inputs![input_tensor])?;
 
-        // 自动识别 21 关键点输出（63 floats）与手部置信度（1 float）
+        // 精准区分图像平面 21 关键点 (landmarks, 值域 [0..224]) 与 3D 世界坐标 (world_landmarks, 值域 [-0.1..0.1])
+        // 以及精准区分手部存在置信度 (conf/score/Identity_1) 与左右手分数 (handedness/Identity_2，避免左手 0.05 被误当成置信度丢弃！)
         let mut raw_landmarks: Option<Vec<f32>> = None;
-        let mut hand_score: Option<f32> = None;
+        let mut fallback_landmarks: Option<Vec<f32>> = None;
+        let mut named_score: Option<f32> = None;
+        let mut scalar_outputs: Vec<(String, f32)> = Vec::new();
 
-        for (_, value) in outputs.iter() {
+        for (name, value) in outputs.iter() {
+            let lower = name.to_ascii_lowercase();
             if let Ok((_, data)) = value.try_extract_tensor::<f32>() {
-                if data.len() == 63 && raw_landmarks.is_none() {
-                    raw_landmarks = Some(data.to_vec());
-                } else if data.len() == 1 && hand_score.is_none() {
+                if data.len() == 63 {
+                    let max_abs = data.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+                    // 优先选择非 world 且坐标值域在像素空间的张量
+                    if !lower.contains("world") && (max_abs > 1.5 || raw_landmarks.is_none()) {
+                        raw_landmarks = Some(data.to_vec());
+                    } else if fallback_landmarks.is_none() {
+                        fallback_landmarks = Some(data.to_vec());
+                    }
+                } else if data.len() == 1 {
                     let s = data[0];
-                    hand_score = Some(if (0.0..=1.0).contains(&s) { s } else { sigmoid(s) });
+                    let prob = if (0.0..=1.0).contains(&s) { s } else { sigmoid(s) };
+                    if lower.contains("conf") || lower.contains("score") || lower.contains("flag") {
+                        named_score = Some(prob);
+                    } else if !lower.contains("hand") && !lower.contains("lr") {
+                        scalar_outputs.push((lower, prob));
+                    }
                 }
             }
         }
 
-        let raw_landmarks =
-            raw_landmarks.ok_or_else(|| anyhow!("手部关键点模型缺少 21x3 关键点输出"))?;
-        let score = hand_score.unwrap_or(1.0);
+        let raw_landmarks = raw_landmarks
+            .or(fallback_landmarks)
+            .ok_or_else(|| anyhow!("手部关键点模型缺少 21x3 关键点输出"))?;
+
+        // 若输出名匿名（如 Identity_1 / Identity_2），优先取第一个非 handedness 标量；若仍有多个，避免误选左手 0.0x
+        let score = named_score.unwrap_or_else(|| {
+            if let Some((_, p)) = scalar_outputs.iter().find(|(n, _)| n.ends_with("_1")) {
+                *p
+            } else if let Some((_, p)) = scalar_outputs.first() {
+                *p
+            } else {
+                1.0
+            }
+        });
         if score < self.landmark_threshold {
             return Ok(None);
         }

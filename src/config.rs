@@ -87,8 +87,8 @@ impl Default for ModelsConfig {
         Self {
             palm_detection: "models/palm_detection_mediapipe_2023feb.onnx".to_string(),
             hand_landmark: "models/handpose_estimation_mediapipe_2023feb.onnx".to_string(),
-            palm_score_threshold: 0.50,
-            landmark_score_threshold: 0.50,
+            palm_score_threshold: 0.35,
+            landmark_score_threshold: 0.30,
             intra_threads: 0,
         }
     }
