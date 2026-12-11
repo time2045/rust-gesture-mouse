@@ -1,0 +1,38 @@
+[package]
+name = "rust-gesture-mouse"
+version = "0.1.0"
+edition = "2021"
+description = "基于 Rust 与 ONNX Runtime 的跨平台摄像头手势识别虚拟鼠标"
+repository = "https://github.com/time2045/rust-gesture-mouse"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.4"
+enigo = "0.3"
+image = { version = "=0.25.6", default-features = false }
+minifb = "0.27"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+
+[target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
+ort = { version = "=2.0.0-rc.10", features = ["download-binaries", "copy-dylibs"] }
+
+[target.'cfg(all(target_os = "windows", target_env = "gnu"))'.dependencies]
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nokhwa = { version = "0.10", features = ["input-msmf"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nokhwa = { version = "0.10", features = ["input-v4l"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nokhwa = { version = "0.10", features = ["input-avfoundation"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
