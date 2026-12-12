@@ -1,4 +1,4 @@
-use crate::config::{CursorConfig, GestureConfig};
+use crate::config::{CursorConfig, CursorMode, GestureConfig, SwipePreset};
 use crate::detector::Point3D;
 use std::f32::consts::PI;
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ pub enum GestureKind {
     LeftPinch,
     RightPinch,
     Scroll,
+    ThreeFingerSwipe,
     OpenPalm,
 }
 
@@ -40,6 +41,7 @@ impl GestureKind {
             GestureKind::LeftPinch => "LEFT_PINCH",
             GestureKind::RightPinch => "RIGHT_PINCH",
             GestureKind::Scroll => "SCROLL",
+            GestureKind::ThreeFingerSwipe => "SWIPE",
             GestureKind::OpenPalm => "OPEN_PALM",
         }
     }
@@ -50,6 +52,8 @@ impl GestureKind {
 pub enum MouseAction {
     /// 移动光标到归一化屏幕坐标 [0.0, 1.0]
     Move { x: f32, y: f32 },
+    /// 相对触控板模式位移增量（归一化屏幕比例）
+    MoveRelative { dx: f32, dy: f32 },
     /// 左键单击
     LeftClick,
     /// 左键双击
@@ -62,6 +66,10 @@ pub enum MouseAction {
     RightClick,
     /// 垂直滚轮滚动（正负方向由 enigo 平台与配置决定）
     Scroll(i32),
+    /// 三指向左挥动快捷手势
+    SwipeLeft,
+    /// 三指向右挥动快捷手势
+    SwipeRight,
     /// 暂停/恢复接管状态发生变化
     TogglePause(bool),
 }
@@ -73,6 +81,8 @@ pub struct GestureOutput {
     pub pause_progress: f32,
     pub cursor_frozen: bool,
     pub dragging: bool,
+    /// 当前帧实时测量的拇指-食指捏合比例（相对掌心），供一键校准向导采样
+    pub pinch_ratio: Option<f32>,
     pub actions: Vec<MouseAction>,
 }
 
@@ -199,6 +209,13 @@ pub struct GestureProcessor {
     last_scroll_y: Option<f32>,
     scroll_accumulator: f32,
 
+    // 相对触控板模式参考点
+    last_rel_anchor: Option<(f32, f32)>,
+
+    // 三指挥动快捷手势状态
+    swipe_anchor_x: Option<f32>,
+    last_swipe_at: Option<Instant>,
+
     // 安全暂停开关状态
     paused: bool,
     open_palm_started_at: Option<Instant>,
@@ -236,6 +253,9 @@ impl GestureProcessor {
             last_right_click_at: None,
             last_scroll_y: None,
             scroll_accumulator: 0.0,
+            last_rel_anchor: None,
+            swipe_anchor_x: None,
+            last_swipe_at: None,
             paused: false,
             open_palm_started_at: None,
             open_palm_toggled: false,
@@ -252,6 +272,8 @@ impl GestureProcessor {
         if paused {
             self.last_scroll_y = None;
             self.scroll_accumulator = 0.0;
+            self.last_rel_anchor = None;
+            self.swipe_anchor_x = None;
         }
     }
 
@@ -260,13 +282,17 @@ impl GestureProcessor {
         cursor_cfg: CursorConfig,
         scroll_sensitivity: f32,
         scroll_invert: bool,
+        pinch_enter_ratio: f32,
+        pinch_exit_ratio: f32,
+        swipe_preset: SwipePreset,
     ) {
+        let mode_changed = self.cursor_cfg.mode != cursor_cfg.mode;
         let filter_changed = (self.cursor_cfg.filter_min_cutoff - cursor_cfg.filter_min_cutoff)
             .abs()
             > 1e-4
             || (self.cursor_cfg.filter_beta - cursor_cfg.filter_beta).abs() > 1e-4
             || (self.cursor_cfg.filter_d_cutoff - cursor_cfg.filter_d_cutoff).abs() > 1e-4;
-        if filter_changed {
+        if filter_changed || mode_changed {
             self.filter_x = OneEuroFilter::new(
                 cursor_cfg.filter_min_cutoff,
                 cursor_cfg.filter_beta,
@@ -277,10 +303,15 @@ impl GestureProcessor {
                 cursor_cfg.filter_beta,
                 cursor_cfg.filter_d_cutoff,
             );
+            self.last_rel_anchor = None;
+            self.last_cursor_pos = None;
         }
         self.cursor_cfg = cursor_cfg;
         self.gesture_cfg.scroll_sensitivity = scroll_sensitivity;
         self.gesture_cfg.scroll_invert = scroll_invert;
+        self.gesture_cfg.pinch_enter_ratio = pinch_enter_ratio;
+        self.gesture_cfg.pinch_exit_ratio = pinch_exit_ratio;
+        self.gesture_cfg.swipe_preset = swipe_preset;
     }
 
     #[allow(dead_code)]
@@ -306,6 +337,7 @@ impl GestureProcessor {
                 pause_progress: 0.0,
                 cursor_frozen: false,
                 dragging: self.is_dragging(),
+                pinch_ratio: None,
                 actions,
             };
         };
@@ -316,9 +348,11 @@ impl GestureProcessor {
         let palm_size = dist2d(lm[WRIST], lm[MIDDLE_MCP]).max(1e-4);
         let left_pinch_ratio = dist2d(lm[THUMB_TIP], lm[INDEX_TIP]) / palm_size;
         let right_pinch_ratio = dist2d(lm[THUMB_TIP], lm[MIDDLE_TIP]) / palm_size;
+        let middle_not_curled_into_palm =
+            dist2d(lm[MIDDLE_TIP], lm[WRIST]) > dist2d(lm[MIDDLE_MCP], lm[WRIST]) * 1.05;
         let pre_pinch_threshold = self.gesture_cfg.pinch_enter_ratio * 1.40;
-        let in_pre_pinch_zone =
-            left_pinch_ratio < pre_pinch_threshold || right_pinch_ratio < pre_pinch_threshold;
+        let in_pre_pinch_zone = left_pinch_ratio < pre_pinch_threshold
+            || (middle_not_curled_into_palm && right_pinch_ratio < pre_pinch_threshold);
 
         // 1. 瞬时几何分类（带迟滞阈值）
         let raw_gesture = self.classify_raw_gesture(lm);
@@ -332,12 +366,15 @@ impl GestureProcessor {
             self.release_drag_if_needed(&mut actions);
             self.last_scroll_y = None;
             self.scroll_accumulator = 0.0;
+            self.last_rel_anchor = None;
+            self.swipe_anchor_x = None;
             return GestureOutput {
                 gesture: stable,
                 paused: true,
                 pause_progress,
                 cursor_frozen: false,
                 dragging: false,
+                pinch_ratio: Some(left_pinch_ratio),
                 actions,
             };
         }
@@ -356,6 +393,7 @@ impl GestureProcessor {
         if dragging {
             self.last_scroll_y = None;
             self.scroll_accumulator = 0.0;
+            self.swipe_anchor_x = None;
             let mid_x = (lm[THUMB_TIP].x + lm[INDEX_TIP].x) * 0.5;
             let mid_y = (lm[THUMB_TIP].y + lm[INDEX_TIP].y) * 0.5;
             self.emit_cursor_move(mid_x, mid_y, dt, &mut actions);
@@ -364,6 +402,8 @@ impl GestureProcessor {
                 GestureKind::RightPinch => {
                     self.last_scroll_y = None;
                     self.scroll_accumulator = 0.0;
+                    self.last_rel_anchor = None;
+                    self.swipe_anchor_x = None;
                     let cooldown = Duration::from_millis(self.gesture_cfg.right_click_cooldown_ms);
                     let ready = self
                         .last_right_click_at
@@ -375,6 +415,8 @@ impl GestureProcessor {
                     }
                 }
                 GestureKind::Scroll => {
+                    self.last_rel_anchor = None;
+                    self.swipe_anchor_x = None;
                     let mid_y = (lm[INDEX_TIP].y + lm[MIDDLE_TIP].y) * 0.5;
                     if let Some(prev_y) = self.last_scroll_y {
                         let dy = mid_y - prev_y;
@@ -395,15 +437,44 @@ impl GestureProcessor {
                     }
                     self.last_scroll_y = Some(mid_y);
                 }
+                GestureKind::ThreeFingerSwipe => {
+                    self.last_scroll_y = None;
+                    self.scroll_accumulator = 0.0;
+                    self.last_rel_anchor = None;
+                    let cx = (lm[INDEX_TIP].x + lm[MIDDLE_TIP].x + lm[RING_TIP].x) / 3.0;
+                    if let Some(anchor_x) = self.swipe_anchor_x {
+                        let dx = cx - anchor_x;
+                        let cooldown = Duration::from_millis(self.gesture_cfg.swipe_cooldown_ms);
+                        let ready = self
+                            .last_swipe_at
+                            .map(|t| now.saturating_duration_since(t) >= cooldown)
+                            .unwrap_or(true);
+                        if ready && dx.abs() >= self.gesture_cfg.swipe_threshold {
+                            if dx > 0.0 {
+                                actions.push(MouseAction::SwipeRight);
+                            } else {
+                                actions.push(MouseAction::SwipeLeft);
+                            }
+                            self.last_swipe_at = Some(now);
+                            self.swipe_anchor_x = Some(cx);
+                        }
+                    } else {
+                        self.swipe_anchor_x = Some(cx);
+                    }
+                }
                 GestureKind::OpenPalm => {
                     self.last_scroll_y = None;
                     self.scroll_accumulator = 0.0;
+                    self.last_rel_anchor = None;
+                    self.swipe_anchor_x = None;
                 }
                 GestureKind::Move | GestureKind::LeftPinch | GestureKind::None => {
                     self.last_scroll_y = None;
                     self.scroll_accumulator = 0.0;
-                    // 只要当前瞬时不是五指张开/滚轮且未进入预冻结带，立刻零延迟跟手移动光标
-                    if !cursor_frozen && raw_gesture == GestureKind::Move {
+                    self.swipe_anchor_x = None;
+                    if cursor_frozen {
+                        self.last_rel_anchor = None;
+                    } else if raw_gesture == GestureKind::Move {
                         self.emit_cursor_move(lm[INDEX_TIP].x, lm[INDEX_TIP].y, dt, &mut actions);
                     }
                 }
@@ -422,6 +493,7 @@ impl GestureProcessor {
             pause_progress,
             cursor_frozen,
             dragging,
+            pinch_ratio: Some(left_pinch_ratio),
             actions,
         }
     }
@@ -442,6 +514,9 @@ impl GestureProcessor {
         // 捏合距离（相对掌心归一化）+ 迟滞阈值
         let left_pinch_ratio = dist2d(lm[THUMB_TIP], lm[INDEX_TIP]) / palm_size;
         let right_pinch_ratio = dist2d(lm[THUMB_TIP], lm[MIDDLE_TIP]) / palm_size;
+        // 避免握拳收起中指时指尖碰触拇指导致误触右键：中指指尖需高于中指掌指关节(MCP)
+        let middle_not_curled_into_palm =
+            dist2d(lm[MIDDLE_TIP], lm[WRIST]) > dist2d(lm[MIDDLE_MCP], lm[WRIST]) * 1.05;
 
         self.left_pinch_active = if self.left_pinch_active {
             left_pinch_ratio < self.gesture_cfg.pinch_exit_ratio
@@ -449,7 +524,9 @@ impl GestureProcessor {
             left_pinch_ratio < self.gesture_cfg.pinch_enter_ratio
         };
 
-        self.right_pinch_active = if self.right_pinch_active {
+        self.right_pinch_active = if !middle_not_curled_into_palm {
+            false
+        } else if self.right_pinch_active {
             right_pinch_ratio < self.gesture_cfg.pinch_exit_ratio
         } else {
             right_pinch_ratio < self.gesture_cfg.pinch_enter_ratio
@@ -478,7 +555,17 @@ impl GestureProcessor {
             return GestureKind::RightPinch;
         }
 
-        // 优先级 4：食指 + 中指伸直且并拢（无名指、小指弯曲）→ 滚轮滚动
+        // 优先级 4：三指伸直（食指+中指+无名指伸直，小指弯曲）→ 左右挥动快捷手势
+        if self.gesture_cfg.swipe_preset != SwipePreset::Disabled
+            && index_ext
+            && middle_ext
+            && ring_ext
+            && !pinky_ext
+        {
+            return GestureKind::ThreeFingerSwipe;
+        }
+
+        // 优先级 5：食指 + 中指伸直且并拢（无名指、小指弯曲）→ 滚轮滚动
         let index_middle_gap = dist2d(lm[INDEX_TIP], lm[MIDDLE_TIP]) / palm_size;
         if index_ext
             && middle_ext
@@ -489,7 +576,7 @@ impl GestureProcessor {
             return GestureKind::Scroll;
         }
 
-        // 优先级 5：只要检测到有效手部且不是上述功能手势，默认平滑跟随食指指尖移动（极简自然，不强迫握拳）
+        // 优先级 6：只要检测到有效手部且不是上述功能手势，默认平滑跟随食指指尖移动（极简自然，不强迫握拳）
         GestureKind::Move
     }
 
@@ -576,28 +663,53 @@ impl GestureProcessor {
     }
 
     fn emit_cursor_move(&mut self, raw_x: f32, raw_y: f32, dt: f32, actions: &mut Vec<MouseAction>) {
-        let (mapped_x, mapped_y) = map_roi_to_screen(
-            raw_x,
-            raw_y,
-            self.cursor_cfg.roi_ratio,
-            self.cursor_cfg.sensitivity,
-        );
-        let smooth_x = self.filter_x.filter(mapped_x, dt).clamp(0.0, 1.0);
-        let smooth_y = self.filter_y.filter(mapped_y, dt).clamp(0.0, 1.0);
+        match self.cursor_cfg.mode {
+            CursorMode::Absolute => {
+                let (mapped_x, mapped_y) = map_roi_to_screen(
+                    raw_x,
+                    raw_y,
+                    self.cursor_cfg.roi_ratio,
+                    self.cursor_cfg.sensitivity,
+                );
+                let smooth_x = self.filter_x.filter(mapped_x, dt).clamp(0.0, 1.0);
+                let smooth_y = self.filter_y.filter(mapped_y, dt).clamp(0.0, 1.0);
 
-        // 死区抑制微抖
-        if let Some((lx, ly)) = self.last_cursor_pos {
-            let delta = ((smooth_x - lx).powi(2) + (smooth_y - ly).powi(2)).sqrt();
-            if delta < self.cursor_cfg.deadzone {
-                return;
+                if let Some((lx, ly)) = self.last_cursor_pos {
+                    let delta = ((smooth_x - lx).powi(2) + (smooth_y - ly).powi(2)).sqrt();
+                    if delta < self.cursor_cfg.deadzone {
+                        return;
+                    }
+                }
+
+                self.last_cursor_pos = Some((smooth_x, smooth_y));
+                actions.push(MouseAction::Move {
+                    x: smooth_x,
+                    y: smooth_y,
+                });
+            }
+            CursorMode::Relative => {
+                let smooth_x = self.filter_x.filter(raw_x, dt);
+                let smooth_y = self.filter_y.filter(raw_y, dt);
+
+                if let Some((px, py)) = self.last_rel_anchor {
+                    let dx = smooth_x - px;
+                    let dy = smooth_y - py;
+                    let dist = dx.hypot(dy);
+                    if dist >= self.cursor_cfg.deadzone {
+                        // 非线性触控板加速曲线：慢移极精微调，快挥瞬间跨屏
+                        let gain = self.cursor_cfg.relative_speed
+                            * (1.0 + self.cursor_cfg.relative_accel * (dist * 45.0).min(2.5));
+                        actions.push(MouseAction::MoveRelative {
+                            dx: dx * gain,
+                            dy: dy * gain,
+                        });
+                        self.last_rel_anchor = Some((smooth_x, smooth_y));
+                    }
+                } else {
+                    self.last_rel_anchor = Some((smooth_x, smooth_y));
+                }
             }
         }
-
-        self.last_cursor_pos = Some((smooth_x, smooth_y));
-        actions.push(MouseAction::Move {
-            x: smooth_x,
-            y: smooth_y,
-        });
     }
 
     fn reset_transient_on_hand_lost(&mut self, now: Instant, actions: &mut Vec<MouseAction>) {
@@ -608,6 +720,8 @@ impl GestureProcessor {
         self.right_pinch_active = false;
         self.last_scroll_y = None;
         self.scroll_accumulator = 0.0;
+        self.last_rel_anchor = None;
+        self.swipe_anchor_x = None;
         self.open_palm_started_at = None;
         self.open_palm_toggled = false;
 
@@ -801,5 +915,39 @@ mod tests {
         let r2 = proc.update(Some(&palm), t0 + Duration::from_millis(3200));
         assert!(r2.paused);
         assert!(r2.actions.is_empty());
+    }
+
+    #[test]
+    fn test_relative_trackpad_mode_and_three_finger_swipe() {
+        let mut c_cfg = CursorConfig::default();
+        c_cfg.mode = CursorMode::Relative;
+        let mut g_cfg = GestureConfig::default();
+        g_cfg.debounce_frames = 1;
+        g_cfg.swipe_threshold = 0.08;
+        let mut proc = GestureProcessor::new(c_cfg, g_cfg);
+
+        let t0 = Instant::now();
+        let mut h1 = make_hand(true, false, false, false, false, false, false, false);
+        proc.update(Some(&h1), t0);
+
+        // 向右移动食指 -> 应产生正向 MoveRelative
+        h1[INDEX_TIP].x += 0.05;
+        let r_rel = proc.update(Some(&h1), t0 + Duration::from_millis(33));
+        assert!(
+            r_rel
+                .actions
+                .iter()
+                .any(|a| matches!(a, MouseAction::MoveRelative { dx, .. } if *dx > 0.05)),
+            "相对模式应输出加速后的正向位移"
+        );
+
+        // 三指伸直向右挥动 -> 触发 SwipeRight
+        let mut swipe_hand = make_hand(true, true, true, false, false, false, false, false);
+        proc.update(Some(&swipe_hand), t0 + Duration::from_millis(100));
+        swipe_hand[INDEX_TIP].x += 0.12;
+        swipe_hand[MIDDLE_TIP].x += 0.12;
+        swipe_hand[RING_TIP].x += 0.12;
+        let r_sw = proc.update(Some(&swipe_hand), t0 + Duration::from_millis(150));
+        assert!(r_sw.actions.contains(&MouseAction::SwipeRight));
     }
 }

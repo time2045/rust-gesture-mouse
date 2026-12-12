@@ -244,3 +244,61 @@ pub fn show_main_window_native(title: &str) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn show_main_window_native(_title: &str) {}
+
+/// 检查是否已启用开机自启动（Windows 用户级 HKCU Run，无需管理员权限）
+#[cfg(target_os = "windows")]
+pub fn is_autostart_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "RustGestureMouse",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_autostart_enabled() -> bool {
+    false
+}
+
+/// 开启或关闭 Windows 开机自启动
+#[cfg(target_os = "windows")]
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
+        let val = format!("\"{}\"", exe.display());
+        let out = Command::new("reg")
+            .args(["add", key, "/v", "RustGestureMouse", "/t", "REG_SZ", "/d", &val, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("写入注册表失败: {e}"))?;
+        if !out.status.success() {
+            return Err("写入开机自启注册表项失败".to_string());
+        }
+    } else {
+        let _ = Command::new("reg")
+            .args(["delete", key, "/v", "RustGestureMouse", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_autostart(_enabled: bool) -> Result<(), String> {
+    Err("当前平台暂未内置开机自启设置".to_string())
+}

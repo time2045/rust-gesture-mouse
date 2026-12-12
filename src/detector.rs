@@ -585,3 +585,66 @@ fn generate_blazepalm_anchors() -> Vec<Anchor> {
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x.clamp(-40.0, 40.0)).exp())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn test_warp_rotated_square_and_inverse_mapping() {
+        let mut frame = RgbImage::new(320, 240);
+        // 在原图 (190, 100) 放一个 5x5 亮红色标记块，测试旋转采样与逆旋转还原闭环
+        let target_x = 190.0_f32;
+        let target_y = 100.0_f32;
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                frame.put_pixel(
+                    (target_x as i32 + dx) as u32,
+                    (target_y as i32 + dy) as u32,
+                    Rgb([255, 0, 0]),
+                );
+            }
+        }
+
+        for deg in [0.0_f32, 30.0, -45.0, 90.0] {
+            let roi = RotatedRoi {
+                cx: 160.0,
+                cy: 120.0,
+                size: 140.0,
+                rotation: deg.to_radians(),
+            };
+            let warped = warp_rotated_square(&frame, roi, 224);
+
+            // 找到 warped 图像中红色标记的质心
+            let mut sum_x = 0.0_f32;
+            let mut sum_y = 0.0_f32;
+            let mut count = 0.0_f32;
+            for y in 0..224 {
+                for x in 0..224 {
+                    if warped.get_pixel(x, y)[0] > 200 {
+                        sum_x += x as f32 + 0.5;
+                        sum_y += y as f32 + 0.5;
+                        count += 1.0;
+                    }
+                }
+            }
+            assert!(count >= 4.0, "角度 {deg}° 应能采样到红色标记块");
+            let wx = sum_x / count;
+            let wy = sum_y / count;
+
+            // 使用与 run_landmark_on_roi 完全一致的逆旋转公式还原回原图坐标
+            let (sin_r, cos_r) = roi.rotation.sin_cos();
+            let lx = (wx / 224.0 - 0.5) * roi.size;
+            let ly = (wy / 224.0 - 0.5) * roi.size;
+            let restored_x = roi.cx + lx * cos_r - ly * sin_r;
+            let restored_y = roi.cy + lx * sin_r + ly * cos_r;
+
+            let err = ((restored_x - target_x).powi(2) + (restored_y - target_y).powi(2)).sqrt();
+            assert!(
+                err < 2.0,
+                "角度 {deg}° 逆旋转还原误差过大: err={err:.2}px (got=({restored_x:.1},{restored_y:.1}))"
+            );
+        }
+    }
+}

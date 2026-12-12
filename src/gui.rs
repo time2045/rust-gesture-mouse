@@ -1,23 +1,24 @@
 use crate::camera::{list_cameras, CameraDeviceInfo, Webcam};
-use crate::config::{AppConfig, CursorConfig};
+use crate::config::{AppConfig, CursorConfig, CursorMode, DisplayScope, PowerProfile, SwipePreset};
 use crate::cursor_overlay::{CursorOverlay, CursorVisualMode};
 use crate::detector::{HandDetection, HandDetector};
 use crate::downloader::{download_missing_models, models_ready, DownloadProgress};
 use crate::gesture::{GestureKind, GestureProcessor, MouseAction};
 use crate::mouse::MouseController;
 use crate::system_ui::{
-    generate_app_icon_rgba, poll_hotkey_toggled, show_main_window_native, GlobalPauseHotkey,
-    SystemTray, TrayAction,
+    generate_app_icon_rgba, is_autostart_enabled, poll_hotkey_toggled, set_autostart,
+    show_main_window_native, GlobalPauseHotkey, SystemTray, TrayAction,
 };
 use anyhow::Result;
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, TextureHandle,
     Vec2,
 };
+use image::RgbImage;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,7 @@ struct FrameSnapshot {
     pause_progress: f32,
     cursor_frozen: bool,
     dragging: bool,
+    pinch_ratio: Option<f32>,
     fps: f32,
 }
 
@@ -82,9 +84,13 @@ struct RuntimeParams {
     dry_run: bool,
     show_video: bool,
     fancy_cursor: bool,
+    power_profile: PowerProfile,
     cursor: CursorConfig,
     scroll_sensitivity: f32,
     scroll_invert: bool,
+    pinch_enter_ratio: f32,
+    pinch_exit_ratio: f32,
+    swipe_preset: SwipePreset,
 }
 
 #[derive(Clone)]
@@ -92,6 +98,13 @@ enum DownloadState {
     Idle,
     Downloading(DownloadProgress),
     Error(String),
+}
+
+struct CalibrationSession {
+    started_at: Instant,
+    min_ratio: f32,
+    max_ratio: f32,
+    samples: u32,
 }
 
 struct SharedState {
@@ -122,8 +135,8 @@ pub fn run_gui(cfg: AppConfig, config_path: PathBuf, initial_dry_run: bool) -> R
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rust Gesture Mouse")
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([880.0, 600.0])
+            .with_inner_size([1140.0, 740.0])
+            .with_min_inner_size([900.0, 620.0])
             .with_icon(Arc::new(icon_data)),
         ..Default::default()
     };
@@ -242,10 +255,8 @@ struct GestureMouseApp {
     cfg: AppConfig,
     config_path: PathBuf,
     dry_run: bool,
-    show_video: bool,
-    fancy_cursor: bool,
     show_log_drawer: bool,
-    minimize_to_tray: bool,
+    autostart: bool,
     allow_close: Arc<AtomicBool>,
     cameras: Vec<CameraDeviceInfo>,
     shared: Arc<Mutex<SharedState>>,
@@ -255,6 +266,7 @@ struct GestureMouseApp {
     video_texture: Option<TextureHandle>,
     last_uploaded_seq: u64,
     auto_started: bool,
+    calibration: Option<CalibrationSession>,
     _hotkey: Option<GlobalPauseHotkey>,
     tray: Option<SystemTray>,
 }
@@ -264,11 +276,15 @@ impl GestureMouseApp {
         let params = RuntimeParams {
             flip_horizontal: cfg.camera.flip_horizontal,
             dry_run,
-            show_video: true,
-            fancy_cursor: true,
+            show_video: cfg.preview.enabled,
+            fancy_cursor: cfg.preview.fancy_cursor,
+            power_profile: cfg.system.power_profile,
             cursor: cfg.cursor.clone(),
             scroll_sensitivity: cfg.gesture.scroll_sensitivity,
             scroll_invert: cfg.gesture.scroll_invert,
+            pinch_enter_ratio: cfg.gesture.pinch_enter_ratio,
+            pinch_exit_ratio: cfg.gesture.pinch_exit_ratio,
+            swipe_preset: cfg.gesture.swipe_preset,
         };
 
         let mut init_state = SharedState {
@@ -294,13 +310,8 @@ impl GestureMouseApp {
             }
         };
 
-        let tray = match SystemTray::new() {
-            Ok(t) => {
-                init_state.push_log("系统托盘已就绪：点击关闭可最小化到托盘静默运行。");
-                Some(t)
-            }
-            Err(_) => None,
-        };
+        let tray = SystemTray::new().ok();
+        let autostart = is_autostart_enabled();
 
         if models_ready(&cfg.models) {
             init_state.push_log("已检测到本地 ONNX 模型，正在自动启动摄像头识别...");
@@ -313,8 +324,7 @@ impl GestureMouseApp {
         let allow_close = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(init_state));
 
-        // 独立后台线程直接监听托盘菜单、托盘双击与全局快捷键：
-        // 即使窗口隐藏(Visible=false)导致 egui update() 休眠，也能毫秒级响应显示/暂停/退出！
+        // 独立后台线程直接监听托盘菜单、托盘双击与全局快捷键（窗口隐藏时也能毫秒级响应）
         {
             let alive = Arc::clone(&app_alive);
             let stop_bg = Arc::clone(&stop_flag);
@@ -340,7 +350,6 @@ impl GestureMouseApp {
                         while let Some(action) = poller.poll_event() {
                             match action {
                                 TrayAction::ShowWindow => {
-                                    // 先调用 Win32 原生 ShowWindow + SetForegroundWindow 强行唤醒（不依赖 egui 休眠队列）
                                     show_main_window_native("Rust Gesture Mouse");
                                     ctx_bg.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                                     ctx_bg.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -359,7 +368,6 @@ impl GestureMouseApp {
                                     allow_close_bg.store(true, Ordering::SeqCst);
                                     stop_bg.store(true, Ordering::SeqCst);
                                     alive.store(false, Ordering::SeqCst);
-                                    // 等待后台推理线程安全释放鼠标键并隐藏悬浮光环后直接退出进程，彻底杜绝假死
                                     thread::sleep(Duration::from_millis(120));
                                     std::process::exit(0);
                                 }
@@ -376,10 +384,8 @@ impl GestureMouseApp {
             cfg,
             config_path,
             dry_run,
-            show_video: true,
-            fancy_cursor: true,
             show_log_drawer: false,
-            minimize_to_tray: false,
+            autostart,
             allow_close,
             cameras,
             shared,
@@ -389,6 +395,7 @@ impl GestureMouseApp {
             video_texture: None,
             last_uploaded_seq: 0,
             auto_started: false,
+            calibration: None,
             _hotkey: hotkey,
             tray,
         }
@@ -416,13 +423,13 @@ impl GestureMouseApp {
         if let Ok(mut s) = shared.lock() {
             s.worker_running = true;
             s.push_log(format!(
-                "正在初始化摄像头 #{} 并加载 ONNX 模型...",
+                "正在启动双线程流水线（摄像头 #{} + ONNX 推理）...",
                 cfg.camera.index
             ));
         }
 
         let handle = thread::spawn(move || {
-            run_worker_loop(cfg, shared.clone(), stop_flag, ctx_clone.clone());
+            run_worker_pipeline(cfg, shared.clone(), stop_flag, ctx_clone.clone());
             if let Ok(mut s) = shared.lock() {
                 s.worker_running = false;
                 s.push_log("手势识别引擎已停止。");
@@ -500,11 +507,15 @@ impl GestureMouseApp {
             s.params = RuntimeParams {
                 flip_horizontal: self.cfg.camera.flip_horizontal,
                 dry_run: self.dry_run,
-                show_video: self.show_video,
-                fancy_cursor: self.fancy_cursor,
+                show_video: self.cfg.preview.enabled,
+                fancy_cursor: self.cfg.preview.fancy_cursor,
+                power_profile: self.cfg.system.power_profile,
                 cursor: self.cfg.cursor.clone(),
                 scroll_sensitivity: self.cfg.gesture.scroll_sensitivity,
                 scroll_invert: self.cfg.gesture.scroll_invert,
+                pinch_enter_ratio: self.cfg.gesture.pinch_enter_ratio,
+                pinch_exit_ratio: self.cfg.gesture.pinch_exit_ratio,
+                swipe_preset: self.cfg.gesture.swipe_preset,
             };
         }
     }
@@ -515,6 +526,35 @@ impl GestureMouseApp {
                 if let Some(h) = self.worker_handle.take() {
                     let _ = h.join();
                 }
+            }
+        }
+    }
+
+    fn tick_calibration(&mut self, pinch_ratio: Option<f32>) {
+        let Some(cal) = self.calibration.as_mut() else {
+            return;
+        };
+        if let Some(r) = pinch_ratio {
+            cal.min_ratio = cal.min_ratio.min(r);
+            cal.max_ratio = cal.max_ratio.max(r);
+            cal.samples += 1;
+        }
+        if cal.started_at.elapsed() >= Duration::from_millis(2500) {
+            let done = self.calibration.take().unwrap();
+            if done.samples >= 6 && done.max_ratio - done.min_ratio > 0.12 {
+                let enter = (done.min_ratio + (done.max_ratio - done.min_ratio) * 0.35)
+                    .clamp(0.22, 0.50);
+                let exit = (enter + 0.10).clamp(0.32, 0.62);
+                self.cfg.gesture.pinch_enter_ratio = enter;
+                self.cfg.gesture.pinch_exit_ratio = exit;
+                self.sync_params_to_shared();
+                if let Ok(mut s) = self.shared.lock() {
+                    s.push_log(format!(
+                        "一键校准完成：捏合触发={enter:.2}，松开阈值={exit:.2}（可点击保存配置）。"
+                    ));
+                }
+            } else if let Ok(mut s) = self.shared.lock() {
+                s.push_log("[提示] 校准未采集到明显张开与捏合动作，保持原阈值不变。");
             }
         }
     }
@@ -531,25 +571,28 @@ impl eframe::App for GestureMouseApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.reap_finished_worker();
 
-        // 拦截窗口关闭按钮：若启用了托盘最小化且非托盘菜单触发退出，则隐藏到托盘继续运行
+        // 拦截窗口关闭按钮：仅当用户勾选了最小化到托盘时才隐藏，否则直接干净退出
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.tray.is_some()
-                && self.minimize_to_tray
+                && self.cfg.system.minimize_to_tray
                 && !self.allow_close.load(Ordering::SeqCst)
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 if let Ok(mut s) = self.shared.lock() {
-                    s.push_log("已最小化到系统托盘后台运行（双击或右键托盘图标可恢复/退出）。");
+                    s.push_log("已最小化到系统托盘后台运行（双击或右键托盘图标可秒速恢复/退出）。");
                 }
             }
         }
 
-        // 首次进入且模型齐全时自动启动
+        // 首次进入自动启动 & 按配置自动最小化到托盘
         if !self.auto_started {
             self.auto_started = true;
             if models_ready(&self.cfg.models) {
                 self.start_worker(ctx);
+            }
+            if self.tray.is_some() && self.cfg.system.start_minimized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
 
@@ -563,6 +606,9 @@ impl eframe::App for GestureMouseApp {
             )
         };
 
+        // 更新一键捏合校准采样
+        self.tick_calibration(latest.as_ref().and_then(|l| l.pinch_ratio));
+
         let has_models = models_ready(&self.cfg.models);
         let is_paused = latest.as_ref().map(|l| l.paused).unwrap_or(false);
         let current_fps = latest.as_ref().map(|l| l.fps).unwrap_or(0.0);
@@ -572,7 +618,7 @@ impl eframe::App for GestureMouseApp {
             .unwrap_or(GestureKind::None);
 
         // 上传最新摄像头帧到纹理
-        if self.show_video {
+        if self.cfg.preview.enabled {
             if let Some(snap) = &latest {
                 if snap.seq != self.last_uploaded_seq {
                     if let Some(rgb) = &snap.rgb {
@@ -615,6 +661,15 @@ impl eframe::App for GestureMouseApp {
                         concat!("v", env!("CARGO_PKG_VERSION")),
                         TEXT_MUTED,
                         BG_CONTROL,
+                    );
+                    draw_pill(
+                        ui,
+                        match self.cfg.cursor.mode {
+                            CursorMode::Absolute => "绝对映射",
+                            CursorMode::Relative => "触控板模式",
+                        },
+                        ACCENT_BLUE,
+                        BG_CARD,
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -659,12 +714,8 @@ impl eframe::App for GestureMouseApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let last_msg = logs
-                        .back()
-                        .map(|s| s.as_str())
-                        .unwrap_or("就绪");
-                    let msg_color = log_color(last_msg);
-                    ui.label(RichText::new(last_msg).size(12.5).color(msg_color));
+                    let last_msg = logs.back().map(|s| s.as_str()).unwrap_or("就绪");
+                    ui.label(RichText::new(last_msg).size(12.5).color(log_color(last_msg)));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let toggle_text = if self.show_log_drawer {
@@ -711,7 +762,7 @@ impl eframe::App for GestureMouseApp {
         // 3. 右侧卡片式控制栏
         egui::SidePanel::right("control_sidebar")
             .resizable(false)
-            .exact_width(330.0)
+            .exact_width(340.0)
             .frame(
                 egui::Frame::new()
                     .fill(BG_SIDEBAR)
@@ -720,7 +771,7 @@ impl eframe::App for GestureMouseApp {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    // 卡片 1：运行控制
+                    // 卡片 1：运行与系统控制
                     card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         section_title(ui, "运行控制");
@@ -779,6 +830,8 @@ impl eframe::App for GestureMouseApp {
 
                         ui.add_space(6.0);
                         let mut changed = false;
+
+                        // 摄像头下拉框
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("摄像头").color(TEXT_MUTED));
                             let current_cam_name = self
@@ -790,7 +843,7 @@ impl eframe::App for GestureMouseApp {
 
                             ui.add_enabled_ui(!worker_running, |ui| {
                                 egui::ComboBox::from_id_salt("camera_selector")
-                                    .width(168.0)
+                                    .width(176.0)
                                     .selected_text(current_cam_name)
                                     .show_ui(ui, |ui| {
                                         for cam in &self.cameras {
@@ -806,6 +859,43 @@ impl eframe::App for GestureMouseApp {
                                 }
                             });
                         });
+
+                        // 性能档位
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("性能档位").color(TEXT_MUTED));
+                            let label = match self.cfg.system.power_profile {
+                                PowerProfile::Eco => "节能 (~15 FPS)",
+                                PowerProfile::Balanced => "平衡 (~30 FPS)",
+                                PowerProfile::Max => "极速 (不限速)",
+                            };
+                            egui::ComboBox::from_id_salt("power_profile")
+                                .width(190.0)
+                                .selected_text(label)
+                                .show_ui(ui, |ui| {
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.cfg.system.power_profile,
+                                            PowerProfile::Eco,
+                                            "节能 (~15 FPS)",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.cfg.system.power_profile,
+                                            PowerProfile::Balanced,
+                                            "平衡 (~30 FPS)",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.cfg.system.power_profile,
+                                            PowerProfile::Max,
+                                            "极速 (不限速)",
+                                        )
+                                        .changed();
+                                });
+                        });
+
                         changed |= ui
                             .checkbox(&mut self.cfg.camera.flip_horizontal, "水平镜像画面")
                             .changed();
@@ -813,14 +903,44 @@ impl eframe::App for GestureMouseApp {
                             .checkbox(&mut self.dry_run, "干跑调试（仅识别不移动鼠标）")
                             .changed();
                         changed |= ui
-                            .checkbox(&mut self.show_video, "渲染实时摄像头画面")
+                            .checkbox(&mut self.cfg.preview.enabled, "渲染实时摄像头画面")
                             .changed();
                         changed |= ui
-                            .checkbox(&mut self.fancy_cursor, "炫酷发光手势光标光环")
+                            .checkbox(&mut self.cfg.preview.fancy_cursor, "炫酷发光手势光标光环")
                             .changed();
+
                         if self.tray.is_some() {
-                            ui.checkbox(&mut self.minimize_to_tray, "关闭窗口时最小化到系统托盘");
+                            ui.checkbox(
+                                &mut self.cfg.system.minimize_to_tray,
+                                "关闭窗口时最小化到系统托盘",
+                            );
+                            ui.checkbox(
+                                &mut self.cfg.system.start_minimized,
+                                "启动时自动最小化到托盘",
+                            );
                         }
+
+                        #[cfg(target_os = "windows")]
+                        if ui.checkbox(&mut self.autostart, "Windows 开机自动启动").changed() {
+                            match set_autostart(self.autostart) {
+                                Ok(()) => {
+                                    if let Ok(mut s) = self.shared.lock() {
+                                        s.push_log(if self.autostart {
+                                            "已开启 Windows 开机自动启动。"
+                                        } else {
+                                            "已关闭 Windows 开机自动启动。"
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    self.autostart = !self.autostart;
+                                    if let Ok(mut s) = self.shared.lock() {
+                                        s.push_log(format!("[错误] {err}"));
+                                    }
+                                }
+                            }
+                        }
+
                         if changed {
                             self.sync_params_to_shared();
                         }
@@ -828,27 +948,132 @@ impl eframe::App for GestureMouseApp {
 
                     ui.add_space(10.0);
 
-                    // 卡片 2：手感调优
+                    // 卡片 2：模式与手感调优
                     card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        section_title(ui, "手感调优");
-                        ui.add_space(4.0);
+                        section_title(ui, "模式与手感调优");
+                        ui.add_space(6.0);
 
                         let mut changed = false;
-                        changed |= slider_row(
-                            ui,
-                            "有效区 ROI",
-                            &mut self.cfg.cursor.roi_ratio,
-                            0.35..=0.95,
-                            "中央映射比例：越小手臂移动越轻松",
-                        );
-                        changed |= slider_row(
-                            ui,
-                            "光标灵敏度",
-                            &mut self.cfg.cursor.sensitivity,
-                            0.5..=2.0,
-                            "以屏幕中心为基准的速度倍率",
-                        );
+
+                        // 绝对 / 相对触控板模式切换
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("移动模式").color(TEXT_MUTED));
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.cfg.cursor.mode,
+                                    CursorMode::Absolute,
+                                    "绝对映射",
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.cfg.cursor.mode,
+                                    CursorMode::Relative,
+                                    "空中触控板",
+                                )
+                                .changed();
+                        });
+
+                        // 多显示器范围
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("映射屏幕").color(TEXT_MUTED));
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.cfg.cursor.display_scope,
+                                    DisplayScope::Primary,
+                                    "主显示器",
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.cfg.cursor.display_scope,
+                                    DisplayScope::AllDisplays,
+                                    "全部多屏",
+                                )
+                                .changed();
+                        });
+
+                        // 三指左右挥动快捷手势预设
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("三指挥动").color(TEXT_MUTED));
+                            let swipe_label = match self.cfg.gesture.swipe_preset {
+                                SwipePreset::Browser => "浏览器前进/后退",
+                                SwipePreset::Presentation => "PPT/图片翻页",
+                                SwipePreset::WindowSwitch => "Alt+Tab 切窗口",
+                                SwipePreset::Disabled => "关闭",
+                            };
+                            egui::ComboBox::from_id_salt("swipe_preset")
+                                .width(190.0)
+                                .selected_text(swipe_label)
+                                .show_ui(ui, |ui| {
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.cfg.gesture.swipe_preset,
+                                            SwipePreset::Browser,
+                                            "浏览器前进/后退",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.cfg.gesture.swipe_preset,
+                                            SwipePreset::Presentation,
+                                            "PPT/图片翻页",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.cfg.gesture.swipe_preset,
+                                            SwipePreset::WindowSwitch,
+                                            "Alt+Tab 切窗口",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.cfg.gesture.swipe_preset,
+                                            SwipePreset::Disabled,
+                                            "关闭",
+                                        )
+                                        .changed();
+                                });
+                        });
+
+                        ui.add_space(4.0);
+                        match self.cfg.cursor.mode {
+                            CursorMode::Absolute => {
+                                changed |= slider_row(
+                                    ui,
+                                    "有效区 ROI",
+                                    &mut self.cfg.cursor.roi_ratio,
+                                    0.35..=0.95,
+                                    "中央映射比例：越小手臂移动越轻松",
+                                );
+                                changed |= slider_row(
+                                    ui,
+                                    "光标灵敏度",
+                                    &mut self.cfg.cursor.sensitivity,
+                                    0.5..=2.0,
+                                    "以屏幕中心为基准的速度倍率",
+                                );
+                            }
+                            CursorMode::Relative => {
+                                changed |= slider_row(
+                                    ui,
+                                    "触控板速度",
+                                    &mut self.cfg.cursor.relative_speed,
+                                    0.8..=5.0,
+                                    "相对位移基础速度倍率",
+                                );
+                                changed |= slider_row(
+                                    ui,
+                                    "快速加速比",
+                                    &mut self.cfg.cursor.relative_accel,
+                                    0.0..=3.5,
+                                    "非线性加速：慢移精准微调、快挥跨屏",
+                                );
+                            }
+                        }
+
                         changed |= slider_row(
                             ui,
                             "静止防抖",
@@ -879,42 +1104,77 @@ impl eframe::App for GestureMouseApp {
                         }
 
                         ui.add_space(6.0);
-                        let save_btn = egui::Button::new("保存配置到 config.toml")
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(ui.available_width(), 32.0));
-                        if ui.add(save_btn).clicked() {
-                            match self.cfg.save(&self.config_path) {
-                                Ok(()) => {
+                        // 一键捏合校准向导按钮
+                        if let Some(cal) = &self.calibration {
+                            let prog =
+                                (cal.started_at.elapsed().as_secs_f32() / 2.5).clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(prog)
+                                    .desired_height(26.0)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .text("校准中：请先张开手再捏合食指与拇指")
+                                    .animate(true),
+                            );
+                        } else {
+                            ui.columns(2, |cols| {
+                                let cal_btn = egui::Button::new("一键校准捏合")
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(cols[0].available_width(), 32.0));
+                                if cols[0]
+                                    .add_enabled(worker_running, cal_btn)
+                                    .on_hover_text("2.5 秒自动采样你的张手与捏合手型，自动优化点击阈值")
+                                    .clicked()
+                                {
+                                    self.calibration = Some(CalibrationSession {
+                                        started_at: Instant::now(),
+                                        min_ratio: f32::INFINITY,
+                                        max_ratio: 0.0,
+                                        samples: 0,
+                                    });
                                     if let Ok(mut s) = self.shared.lock() {
-                                        s.push_log(format!(
-                                            "配置已保存至 {}",
-                                            self.config_path.display()
-                                        ));
+                                        s.push_log("开始 2.5 秒捏合校准：请对着镜头自然张开再捏合一次。");
                                     }
                                 }
-                                Err(err) => {
-                                    if let Ok(mut s) = self.shared.lock() {
-                                        s.push_log(format!("[保存失败] {err:#}"));
+
+                                let save_btn = egui::Button::new("保存配置")
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(cols[1].available_width(), 32.0));
+                                if cols[1].add(save_btn).clicked() {
+                                    match self.cfg.save(&self.config_path) {
+                                        Ok(()) => {
+                                            if let Ok(mut s) = self.shared.lock() {
+                                                s.push_log(format!(
+                                                    "配置已保存至 {}",
+                                                    self.config_path.display()
+                                                ));
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if let Ok(mut s) = self.shared.lock() {
+                                                s.push_log(format!("[保存失败] {err:#}"));
+                                            }
+                                        }
                                     }
                                 }
-                            }
+                            });
                         }
                     });
 
                     ui.add_space(10.0);
 
-                    // 卡片 3：手势速查（零 Emoji，干净胶囊排版）
+                    // 卡片 3：手势速查
                     card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         section_title(ui, "手势速查");
                         ui.add_space(6.0);
 
                         let items = [
-                            ("食指伸直", "移动光标", ACCENT_GREEN),
+                            ("食指自然指向", "移动光标", ACCENT_GREEN),
                             ("拇指+食指短捏", "左键单击 / 双击", ACCENT_BLUE),
                             ("拇指+食指长捏", "按住左键拖拽", ACCENT_BLUE),
                             ("拇指+中指捏合", "鼠标右键单击", ACCENT_CYAN),
                             ("食指+中指并拢", "上下滚动滚轮", ACCENT_CYAN),
+                            ("三指左右挥动", "快捷前进 / 翻页", ACCENT_BLUE),
                             ("五指张开 1.5s", "暂停 / 恢复接管", ACCENT_AMBER),
                             ("Ctrl + Alt + P", "全局快捷暂停/恢复", ACCENT_AMBER),
                         ];
@@ -951,7 +1211,7 @@ impl eframe::App for GestureMouseApp {
                     return;
                 }
 
-                if !self.show_video {
+                if !self.cfg.preview.enabled {
                     render_headless_preview_stage(ui, is_paused, current_gesture, current_fps);
                     return;
                 }
@@ -959,6 +1219,7 @@ impl eframe::App for GestureMouseApp {
                 render_video_stage(
                     ui,
                     self.video_texture.as_ref(),
+                    self.cfg.cursor.mode,
                     self.cfg.cursor.roi_ratio,
                     latest.as_ref(),
                     is_paused,
@@ -967,7 +1228,10 @@ impl eframe::App for GestureMouseApp {
                 );
             });
 
-        if worker_running || matches!(download_state, DownloadState::Downloading(_)) {
+        if worker_running
+            || self.calibration.is_some()
+            || matches!(download_state, DownloadState::Downloading(_))
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
@@ -1131,7 +1395,7 @@ fn render_idle_stage(ui: &mut egui::Ui, mut on_start: impl FnMut()) {
                     );
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("点击下方按钮启动摄像头识别，将手放入中央绿色瞄准框内即可流畅控鼠。")
+                        RichText::new("点击下方按钮启动摄像头识别，支持绝对映射与空中触控板双模式。")
                             .color(TEXT_MUTED),
                     );
                     ui.add_space(18.0);
@@ -1189,9 +1453,11 @@ fn render_headless_preview_stage(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_video_stage(
     ui: &mut egui::Ui,
     texture: Option<&TextureHandle>,
+    cursor_mode: CursorMode,
     roi_ratio: f32,
     latest: Option<&FrameSnapshot>,
     is_paused: bool,
@@ -1227,7 +1493,6 @@ fn render_video_stage(
         let img_rect = Rect::from_center_size(rect.center(), draw_size);
         let painter = ui.painter();
 
-        // 渲染摄像头镜像画面
         painter.image(
             tex.id(),
             img_rect,
@@ -1235,28 +1500,29 @@ fn render_video_stage(
             Color32::WHITE,
         );
 
-        // 绘制中央 ROI 有效区科技感四角瞄准角标（Corner Brackets）
-        let ratio = roi_ratio.clamp(0.30, 1.0);
-        let margin = (1.0 - ratio) * 0.5;
-        let roi_rect = Rect::from_min_max(
-            Pos2::new(
-                img_rect.min.x + img_rect.width() * margin,
-                img_rect.min.y + img_rect.height() * margin,
-            ),
-            Pos2::new(
-                img_rect.min.x + img_rect.width() * (1.0 - margin),
-                img_rect.min.y + img_rect.height() * (1.0 - margin),
-            ),
-        );
-        let roi_color = if is_paused { ACCENT_AMBER } else { ACCENT_GREEN };
-        // 极淡参考线
-        painter.rect_stroke(
-            roi_rect,
-            6.0,
-            Stroke::new(1.0, roi_color.linear_multiply(0.28)),
-            egui::StrokeKind::Inside,
-        );
-        draw_corner_brackets(painter, roi_rect, 18.0, Stroke::new(2.5, roi_color));
+        // 绝对模式下绘制中央 ROI 有效区科技感四角瞄准角标
+        if cursor_mode == CursorMode::Absolute {
+            let ratio = roi_ratio.clamp(0.30, 1.0);
+            let margin = (1.0 - ratio) * 0.5;
+            let roi_rect = Rect::from_min_max(
+                Pos2::new(
+                    img_rect.min.x + img_rect.width() * margin,
+                    img_rect.min.y + img_rect.height() * margin,
+                ),
+                Pos2::new(
+                    img_rect.min.x + img_rect.width() * (1.0 - margin),
+                    img_rect.min.y + img_rect.height() * (1.0 - margin),
+                ),
+            );
+            let roi_color = if is_paused { ACCENT_AMBER } else { ACCENT_GREEN };
+            painter.rect_stroke(
+                roi_rect,
+                6.0,
+                Stroke::new(1.0, roi_color.linear_multiply(0.28)),
+                egui::StrokeKind::Inside,
+            );
+            draw_corner_brackets(painter, roi_rect, 18.0, Stroke::new(2.5, roi_color));
+        }
 
         // 绘制手部检测框与 21 关键点骨骼
         if let Some(snap) = latest {
@@ -1315,7 +1581,6 @@ fn render_video_stage(
                     painter.circle_filled(center, r, color);
                 }
 
-                // 预冻结锁定或拖拽时，在拇指(4)与食指(8)之间绘制高亮视觉反馈线
                 if snap.cursor_frozen || snap.dragging {
                     let p_thumb = Pos2::new(
                         img_rect.min.x + det.landmarks[4].x * img_rect.width(),
@@ -1335,7 +1600,6 @@ fn render_video_stage(
                 }
             }
 
-            // 五指张开暂停切换进度条
             if snap.pause_progress > 0.01 {
                 let bar_rect = Rect::from_min_size(
                     img_rect.min,
@@ -1355,11 +1619,7 @@ fn render_video_stage(
             gesture_cn_label(gesture)
         };
         let hud_text = format!("{}  |  {:.0} FPS", state_tag, fps);
-        let galley = painter.layout_no_wrap(
-            hud_text,
-            egui::FontId::proportional(12.5),
-            TEXT_PRIMARY,
-        );
+        let galley = painter.layout_no_wrap(hud_text, egui::FontId::proportional(12.5), TEXT_PRIMARY);
         let hud_rect = Rect::from_min_size(hud_pos, galley.size() + Vec2::new(16.0, 8.0));
         painter.rect_filled(hud_rect, 6.0, Color32::from_rgba_unmultiplied(13, 16, 23, 195));
         painter.rect_stroke(
@@ -1374,16 +1634,12 @@ fn render_video_stage(
 
 fn draw_corner_brackets(painter: &egui::Painter, rect: Rect, len: f32, stroke: Stroke) {
     let l = len.min(rect.width() * 0.25).min(rect.height() * 0.25);
-    // 左上
     painter.line_segment([rect.left_top(), rect.left_top() + Vec2::new(l, 0.0)], stroke);
     painter.line_segment([rect.left_top(), rect.left_top() + Vec2::new(0.0, l)], stroke);
-    // 右上
     painter.line_segment([rect.right_top(), rect.right_top() + Vec2::new(-l, 0.0)], stroke);
     painter.line_segment([rect.right_top(), rect.right_top() + Vec2::new(0.0, l)], stroke);
-    // 左下
     painter.line_segment([rect.left_bottom(), rect.left_bottom() + Vec2::new(l, 0.0)], stroke);
     painter.line_segment([rect.left_bottom(), rect.left_bottom() + Vec2::new(0.0, -l)], stroke);
-    // 右下
     painter.line_segment([rect.right_bottom(), rect.right_bottom() + Vec2::new(-l, 0.0)], stroke);
     painter.line_segment([rect.right_bottom(), rect.right_bottom() + Vec2::new(0.0, -l)], stroke);
 }
@@ -1391,7 +1647,7 @@ fn draw_corner_brackets(painter: &egui::Painter, rect: Rect, len: f32, stroke: S
 fn log_color(line: &str) -> Color32 {
     if line.contains("失败") || line.contains("错误") {
         ACCENT_RED
-    } else if line.contains("警告") || line.contains("提示") {
+    } else if line.contains("警告") || line.contains("提示") || line.contains("重连") {
         ACCENT_AMBER
     } else {
         TEXT_MUTED
@@ -1405,31 +1661,18 @@ fn gesture_cn_label(kind: GestureKind) -> &'static str {
         GestureKind::LeftPinch => "左键捏合/拖拽",
         GestureKind::RightPinch => "右键捏合",
         GestureKind::Scroll => "双指滚轮",
+        GestureKind::ThreeFingerSwipe => "三指挥动",
         GestureKind::OpenPalm => "五指张开(切换暂停)",
     }
 }
 
-fn run_worker_loop(
+/// 双线程解耦流水线：独立采集线程（含休眠断线自动重连） + Latest-Frame 推理线程
+fn run_worker_pipeline(
     cfg: AppConfig,
     shared: Arc<Mutex<SharedState>>,
     stop_flag: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
-    let mut webcam = match Webcam::open(&cfg.camera) {
-        Ok(c) => c,
-        Err(err) => {
-            if let Ok(mut s) = shared.lock() {
-                s.push_log(format!("[错误] {err:#}"));
-            }
-            return;
-        }
-    };
-
-    let (cam_w, cam_h) = webcam.resolution();
-    if let Ok(mut s) = shared.lock() {
-        s.push_log(format!("摄像头已就绪: {}x{}", cam_w, cam_h));
-    }
-
     let mut detector = match HandDetector::new(&cfg.models) {
         Ok(d) => d,
         Err(err) => {
@@ -1443,11 +1686,14 @@ fn run_worker_loop(
         s.push_log(format!("ONNX 模型加载完成: {}", detector.model_summary()));
     }
 
-    let mut mouse = match MouseController::new() {
+    let mut mouse = match MouseController::new(cfg.cursor.display_scope, cfg.gesture.swipe_preset) {
         Ok(m) => {
-            let (sw, sh) = m.screen_size();
+            let b = m.bounds();
             if let Ok(mut s) = shared.lock() {
-                s.push_log(format!("鼠标控制器已就绪，主屏分辨率: {}x{}", sw, sh));
+                s.push_log(format!(
+                    "鼠标控制器已就绪，映射区域: ({}, {}) {}x{}",
+                    b.x, b.y, b.width, b.height
+                ));
             }
             Some(m)
         }
@@ -1459,29 +1705,138 @@ fn run_worker_loop(
         }
     };
 
+    // Latest-Frame 单槽覆盖通道（消除摄像头读帧阻塞与陈旧帧堆积）
+    let frame_slot: Arc<(Mutex<Option<RgbImage>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+
+    // 启动独立摄像头采集线程（内置休眠/拔插自动重连）
+    let cap_handle = {
+        let cam_cfg = cfg.camera.clone();
+        let slot = Arc::clone(&frame_slot);
+        let shared_cap = Arc::clone(&shared);
+        let stop_cap = Arc::clone(&stop_flag);
+        thread::spawn(move || {
+            let mut webcam: Option<Webcam> = None;
+            let mut consecutive_errs: u32 = 0;
+
+            while !stop_cap.load(Ordering::SeqCst) {
+                if webcam.is_none() {
+                    match Webcam::open(&cam_cfg) {
+                        Ok(cam) => {
+                            let (w, h) = cam.resolution();
+                            if let Ok(mut s) = shared_cap.lock() {
+                                s.push_log(format!("摄像头已就绪: {}x{}", w, h));
+                            }
+                            webcam = Some(cam);
+                            consecutive_errs = 0;
+                        }
+                        Err(err) => {
+                            if consecutive_errs == 0 {
+                                if let Ok(mut s) = shared_cap.lock() {
+                                    s.push_log(format!("[警告] 打开摄像头失败，将自动重试: {err:#}"));
+                                }
+                            }
+                            consecutive_errs = consecutive_errs.saturating_add(1);
+                            thread::sleep(Duration::from_millis(1200));
+                            continue;
+                        }
+                    }
+                }
+
+                let flip = shared_cap
+                    .lock()
+                    .map(|s| s.params.flip_horizontal)
+                    .unwrap_or(cam_cfg.flip_horizontal);
+
+                if let Some(cam) = webcam.as_mut() {
+                    cam.set_flip_horizontal(flip);
+                    match cam.capture_rgb() {
+                        Ok(frame) => {
+                            consecutive_errs = 0;
+                            let (lock, cvar) = &*slot;
+                            if let Ok(mut guard) = lock.lock() {
+                                *guard = Some(frame);
+                                cvar.notify_one();
+                            }
+                        }
+                        Err(err) => {
+                            consecutive_errs += 1;
+                            if consecutive_errs >= 15 {
+                                if let Ok(mut s) = shared_cap.lock() {
+                                    s.push_log(format!(
+                                        "[重连] 摄像头连续读帧异常（可能刚休眠唤醒），正在自动重连: {err:#}"
+                                    ));
+                                }
+                                webcam = None;
+                                consecutive_errs = 0;
+                                thread::sleep(Duration::from_millis(800));
+                            } else {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
+                }
+            }
+            // 唤醒可能正在等待的推理线程
+            slot.1.notify_all();
+        })
+    };
+
     let mut processor = GestureProcessor::new(cfg.cursor.clone(), cfg.gesture.clone());
     let overlay = CursorOverlay::new();
-    let (screen_w, screen_h) = mouse
+    let init_bounds = mouse
         .as_ref()
-        .map(|m| m.screen_size())
-        .unwrap_or((1920, 1080));
-    let mut last_cursor_px = (screen_w / 2, screen_h / 2);
+        .map(|m| m.bounds())
+        .unwrap_or(crate::mouse::DisplayBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+    let mut last_cursor_px = (
+        init_bounds.x + init_bounds.width / 2,
+        init_bounds.y + init_bounds.height / 2,
+    );
     let mut frame_seq: u64 = 0;
     let mut fps_frames: u32 = 0;
     let mut fps_timer = Instant::now();
     let mut current_fps = 0.0_f32;
 
     while !stop_flag.load(Ordering::SeqCst) {
+        let loop_start = Instant::now();
+
+        // 从 Latest-Frame 槽位取出最新一帧（最多等待 100ms 避免退出卡死）
+        let frame = {
+            let (lock, cvar) = &*frame_slot;
+            let mut guard = lock.lock().unwrap();
+            if guard.is_none() {
+                let (g, _) = cvar
+                    .wait_timeout(guard, Duration::from_millis(100))
+                    .unwrap();
+                guard = g;
+            }
+            guard.take()
+        };
+
+        let Some(frame) = frame else {
+            continue;
+        };
+
         let (params, pause_override) = {
             let mut s = shared.lock().unwrap();
             (s.params.clone(), s.pause_override.take())
         };
 
-        webcam.set_flip_horizontal(params.flip_horizontal);
+        if let Some(m) = mouse.as_mut() {
+            m.update_runtime(params.cursor.display_scope, params.swipe_preset);
+        }
         processor.update_runtime_params(
             params.cursor,
             params.scroll_sensitivity,
             params.scroll_invert,
+            params.pinch_enter_ratio,
+            params.pinch_exit_ratio,
+            params.swipe_preset,
         );
         if let Some(target_pause) = pause_override {
             processor.set_paused(target_pause);
@@ -1499,17 +1854,6 @@ fn run_worker_loop(
             }
         }
 
-        let frame = match webcam.capture_rgb() {
-            Ok(f) => f,
-            Err(err) => {
-                if let Ok(mut s) = shared.lock() {
-                    s.push_log(format!("[警告] 读帧失败: {err:#}"));
-                }
-                thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-        };
-
         let detection = match detector.detect(&frame) {
             Ok(d) => d,
             Err(err) => {
@@ -1524,39 +1868,47 @@ fn run_worker_loop(
         let output = processor.update(detection.as_ref().map(|d| &d.landmarks), now);
 
         for action in &output.actions {
-            if let MouseAction::TogglePause(paused) = action {
-                if let Ok(mut s) = shared.lock() {
-                    s.push_log(if *paused {
-                        "[手势切换] 五指张开 1.5s -> 已暂停鼠标接管"
-                    } else {
-                        "[手势切换] 五指张开 1.5s -> 已恢复鼠标接管"
-                    });
+            match action {
+                MouseAction::TogglePause(paused) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.push_log(if *paused {
+                            "[手势切换] 五指张开 1.5s -> 已暂停鼠标接管"
+                        } else {
+                            "[手势切换] 五指张开 1.5s -> 已恢复鼠标接管"
+                        });
+                    }
                 }
+                MouseAction::SwipeLeft => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.push_log("[快捷手势] 三指向左挥动");
+                    }
+                }
+                MouseAction::SwipeRight => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.push_log("[快捷手势] 三指向右挥动");
+                    }
+                }
+                MouseAction::LeftClick | MouseAction::LeftDoubleClick | MouseAction::RightClick => {
+                    overlay.trigger_click_ripple();
+                }
+                _ => {}
             }
-            if let MouseAction::Move { x, y } = *action {
-                last_cursor_px = (
-                    (x.clamp(0.0, 1.0) * (screen_w - 1) as f32).round() as i32,
-                    (y.clamp(0.0, 1.0) * (screen_h - 1) as f32).round() as i32,
-                );
-            }
-            if matches!(
-                action,
-                MouseAction::LeftClick | MouseAction::LeftDoubleClick | MouseAction::RightClick
-            ) {
-                overlay.trigger_click_ripple();
-            }
+
             if !params.dry_run {
                 if let Some(m) = mouse.as_mut() {
-                    if let Err(err) = m.execute(action) {
-                        if let Ok(mut s) = shared.lock() {
-                            s.push_log(format!("[警告] 鼠标执行失败: {err:#}"));
+                    match m.execute(action) {
+                        Ok(Some(pos)) => last_cursor_px = pos,
+                        Ok(None) => {}
+                        Err(err) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.push_log(format!("[警告] 鼠标执行失败: {err:#}"));
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 更新炫酷发光手势光标光环
         if params.fancy_cursor && !params.dry_run && !output.paused && detection.is_some() {
             let mode = if output.dragging {
                 CursorVisualMode::Dragging
@@ -1601,14 +1953,26 @@ fn run_worker_loop(
                 pause_progress: output.pause_progress,
                 cursor_frozen: output.cursor_frozen,
                 dragging: output.dragging,
+                pinch_ratio: output.pinch_ratio,
                 fps: current_fps,
             });
         }
         ctx.request_repaint();
+
+        // 按性能档位节流，兼顾低延迟与笔记本静音省电
+        let min_interval = params.power_profile.min_frame_interval_ms();
+        if min_interval > 0 {
+            let used = loop_start.elapsed();
+            let target = Duration::from_millis(min_interval);
+            if used < target {
+                thread::sleep(target - used);
+            }
+        }
     }
 
     overlay.hide();
     if let Some(m) = mouse.as_mut() {
         m.release_all();
     }
+    let _ = cap_handle.join();
 }

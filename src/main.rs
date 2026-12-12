@@ -123,9 +123,9 @@ fn run_headless(cfg: AppConfig, dry_run: bool) -> Result<()> {
         println!("已启用 --dry-run 模式：不会发送系统鼠标事件。");
         None
     } else {
-        let m = MouseController::new()?;
-        let (sw, sh) = m.screen_size();
-        println!("鼠标控制器已就绪，主屏分辨率: {}x{}", sw, sh);
+        let m = MouseController::new(cfg.cursor.display_scope, cfg.gesture.swipe_preset)?;
+        let b = m.bounds();
+        println!("鼠标控制器已就绪，屏幕区域: ({}, {}) {}x{}", b.x, b.y, b.width, b.height);
         Some(m)
     };
 

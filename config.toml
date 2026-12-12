@@ -3,7 +3,7 @@
 [camera]
 # 摄像头索引（0 为系统默认摄像头）
 index = 0
-# 期望采集分辨率与帧率（实际会由 nokhwa 匹配最接近的硬件格式）
+# 期望采集分辨率与帧率
 width = 640
 height = 480
 fps = 30
@@ -11,25 +11,30 @@ fps = 30
 flip_horizontal = true
 
 [models]
-# ONNX 模型路径（可通过 scripts/download_models.* 一键下载）
+# ONNX 模型路径（Release 压缩包已默认内置）
 palm_detection = "models/palm_detection_mediapipe_2023feb.onnx"
 hand_landmark = "models/handpose_estimation_mediapipe_2023feb.onnx"
-# 手掌检测与关键点置信度阈值（调低可显著提升单食指与倾斜手势的召回率）
+# 手掌检测与关键点置信度阈值
 palm_score_threshold = 0.35
 landmark_score_threshold = 0.30
 # 推理线程数（0 表示按 CPU 核心数自动优化）
 intra_threads = 0
 
 [cursor]
+# 移动模式：absolute（绝对 ROI 映射）或 relative（空中触控板相对模式）
+mode = "absolute"
+# 映射屏幕范围：primary（主显示器）或 all_displays（全部多显示器虚拟桌面）
+display_scope = "primary"
 # 有效区映射（ROI Padding）：画面中央 60% 映射到全屏 100%
-# 范围 0.30 ~ 1.00，值越小手臂移动幅度越轻松
 roi_ratio = 0.60
-# 死区阈值（归一化屏幕坐标，小于该位移忽略，进一步抑制微抖）
+# 死区阈值（归一化坐标，小于该位移忽略）
 deadzone = 0.0015
-# 灵敏度倍率（1.0 为 1:1 ROI 映射）
+# 绝对模式灵敏度倍率
 sensitivity = 1.0
-# One-Euro Filter 参数（归一化坐标系 [0, 1]）：
-# min_cutoff 越小静止越稳；beta 越大快速移动越跟手（推荐 15.0 ~ 40.0）
+# 相对触控板模式基础速度与非线性加速系数
+relative_speed = 2.4
+relative_accel = 1.5
+# One-Euro Filter 参数（归一化坐标系 [0, 1]）
 filter_min_cutoff = 1.5
 filter_beta = 25.0
 filter_d_cutoff = 1.0
@@ -51,13 +56,24 @@ scroll_finger_gap_ratio = 0.42
 # 滚轮灵敏度与反转
 scroll_sensitivity = 22.0
 scroll_invert = false
+# 三指左右挥动快捷手势预设：browser / presentation / window_switch / disabled
+swipe_preset = "browser"
+swipe_threshold = 0.09
+swipe_cooldown_ms = 750
 # 五指张开保持多久切换「暂停 / 恢复接管鼠标」（毫秒）
 pause_hold_ms = 1500
 # 丢手超过此毫秒数后自动释放拖拽状态
 hand_lost_release_ms = 350
 
 [preview]
-# 默认是否开启预览窗口（也可通过 CLI --preview 覆盖）
-enabled = false
-# 预览窗口标题
-title = "Rust Gesture Mouse - 调试预览 (ESC 退出)"
+enabled = true
+title = "Rust Gesture Mouse"
+fancy_cursor = true
+
+[system]
+# 性能档位：eco (~15FPS) / balanced (~30FPS) / max (不限速)
+power_profile = "balanced"
+# 点击窗口关闭按钮时最小化到系统托盘
+minimize_to_tray = false
+# 启动程序时自动隐藏到系统托盘
+start_minimized = false
