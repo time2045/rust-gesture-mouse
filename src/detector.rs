@@ -470,8 +470,18 @@ fn rotated_roi_from_landmarks(landmarks: &[Point3D; 21], frame_w: u32, frame_h: 
 }
 
 fn lerp_rotated_roi(a: RotatedRoi, b: RotatedRoi, alpha: f32) -> RotatedRoi {
-    let t = alpha.clamp(0.0, 1.0);
+    // 静止滞回锁：当手部中心位移 < 10px、尺寸变化 < 10px 且旋转角变化 < 6° 时极慢更新裁剪框，
+    // 彻底斩断「关键点微抖 -> 裁剪框微抖 -> 关键点更大抖动」的自激震荡闭环！
+    let dist_px = (b.cx - a.cx).hypot(b.cy - a.cy);
+    let size_diff = (b.size - a.size).abs();
     let diff_r = normalize_angle(b.rotation - a.rotation);
+
+    let t = if dist_px < 10.0 && size_diff < 10.0 && diff_r.abs() < 0.10 {
+        0.06
+    } else {
+        alpha.clamp(0.0, 1.0)
+    };
+
     RotatedRoi {
         cx: a.cx + (b.cx - a.cx) * t,
         cy: a.cy + (b.cy - a.cy) * t,

@@ -1078,16 +1078,27 @@ impl eframe::App for GestureMouseApp {
                             ui,
                             "静止防抖",
                             &mut self.cfg.cursor.filter_min_cutoff,
-                            0.2..=4.0,
-                            "One-Euro Filter min_cutoff：越小静止越稳",
+                            0.15..=2.5,
+                            "One-Euro Filter min_cutoff：越小静止越稳（推荐 0.4~0.7）",
                         );
                         changed |= slider_row(
                             ui,
                             "快速跟手",
                             &mut self.cfg.cursor.filter_beta,
-                            0.0..=60.0,
-                            "One-Euro Filter beta（归一化坐标系）：越大快速挥手越跟手",
+                            0.0..=15.0,
+                            "One-Euro Filter beta：越大快速挥手延迟越低，过大容易抖动（推荐 3.0~6.0）",
                         );
+                        if slider_row(
+                            ui,
+                            "捏合触发线",
+                            &mut self.cfg.gesture.pinch_enter_ratio,
+                            0.25..=0.65,
+                            "拇指与食指靠近到此比例即触发点击，越大越容易点中（推荐 0.45）",
+                        ) {
+                            self.cfg.gesture.pinch_exit_ratio =
+                                (self.cfg.gesture.pinch_enter_ratio + 0.13).clamp(0.35, 0.78);
+                            changed = true;
+                        }
                         changed |= slider_row(
                             ui,
                             "滚轮速度",
@@ -1221,6 +1232,7 @@ impl eframe::App for GestureMouseApp {
                     self.video_texture.as_ref(),
                     self.cfg.cursor.mode,
                     self.cfg.cursor.roi_ratio,
+                    self.cfg.gesture.pinch_enter_ratio,
                     latest.as_ref(),
                     is_paused,
                     current_gesture,
@@ -1459,6 +1471,7 @@ fn render_video_stage(
     texture: Option<&TextureHandle>,
     cursor_mode: CursorMode,
     roi_ratio: f32,
+    pinch_threshold: f32,
     latest: Option<&FrameSnapshot>,
     is_paused: bool,
     gesture: GestureKind,
@@ -1609,7 +1622,7 @@ fn render_video_stage(
             }
         }
 
-        // 左上角半透明悬浮 HUD
+        // 左上角半透明悬浮 HUD（实时显示当前状态、捏合距离/阈值与 FPS）
         let hud_pos = img_rect.min + Vec2::new(12.0, 12.0);
         let state_tag = if latest.map(|s| s.dragging).unwrap_or(false) {
             "拖拽中"
@@ -1618,7 +1631,11 @@ fn render_video_stage(
         } else {
             gesture_cn_label(gesture)
         };
-        let hud_text = format!("{}  |  {:.0} FPS", state_tag, fps);
+        let pinch_info = latest
+            .and_then(|s| s.pinch_ratio)
+            .map(|r| format!("  |  捏合 {:.2}/{:.2}", r, pinch_threshold))
+            .unwrap_or_default();
+        let hud_text = format!("{}{}  |  {:.0} FPS", state_tag, pinch_info, fps);
         let galley = painter.layout_no_wrap(hud_text, egui::FontId::proportional(12.5), TEXT_PRIMARY);
         let hud_rect = Rect::from_min_size(hud_pos, galley.size() + Vec2::new(16.0, 8.0));
         painter.rect_filled(hud_rect, 6.0, Color32::from_rgba_unmultiplied(13, 16, 23, 195));
@@ -1888,8 +1905,23 @@ fn run_worker_pipeline(
                         s.push_log("[快捷手势] 三指向右挥动");
                     }
                 }
-                MouseAction::LeftClick | MouseAction::LeftDoubleClick | MouseAction::RightClick => {
+                MouseAction::LeftClick => {
                     overlay.trigger_click_ripple();
+                    if let Ok(mut s) = shared.lock() {
+                        s.push_log("[点击] 左键单击");
+                    }
+                }
+                MouseAction::LeftDoubleClick => {
+                    overlay.trigger_click_ripple();
+                    if let Ok(mut s) = shared.lock() {
+                        s.push_log("[点击] 左键双击");
+                    }
+                }
+                MouseAction::RightClick => {
+                    overlay.trigger_click_ripple();
+                    if let Ok(mut s) = shared.lock() {
+                        s.push_log("[点击] 右键单击");
+                    }
                 }
                 _ => {}
             }

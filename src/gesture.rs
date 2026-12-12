@@ -10,6 +10,7 @@ const THUMB_IP: usize = 3;
 const THUMB_TIP: usize = 4;
 const INDEX_MCP: usize = 5;
 const INDEX_PIP: usize = 6;
+const INDEX_DIP: usize = 7;
 const INDEX_TIP: usize = 8;
 const MIDDLE_MCP: usize = 9;
 const MIDDLE_PIP: usize = 10;
@@ -350,14 +351,14 @@ impl GestureProcessor {
         let right_pinch_ratio = dist2d(lm[THUMB_TIP], lm[MIDDLE_TIP]) / palm_size;
         let middle_not_curled_into_palm =
             dist2d(lm[MIDDLE_TIP], lm[WRIST]) > dist2d(lm[MIDDLE_MCP], lm[WRIST]) * 1.05;
-        let pre_pinch_threshold = self.gesture_cfg.pinch_enter_ratio * 1.40;
+        let pre_pinch_threshold = self.gesture_cfg.pinch_enter_ratio * 1.22;
         let in_pre_pinch_zone = left_pinch_ratio < pre_pinch_threshold
             || (middle_not_curled_into_palm && right_pinch_ratio < pre_pinch_threshold);
 
-        // 1. 瞬时几何分类（带迟滞阈值）
+        // 1. 瞬时几何分类（带宽迟滞阈值，捏合优先级最高）
         let raw_gesture = self.classify_raw_gesture(lm);
 
-        // 2. 多帧防抖状态机（仅用于离散手势：捏合/滚轮/暂停；普通移动零帧延迟）
+        // 2. 多帧防抖状态机（用于滚轮/挥动/暂停等离散手势；左键捏合已带宽迟滞，直接零帧延迟触发避免漏点）
         let stable = self.update_debounce(raw_gesture);
 
         // 3. 安全暂停开关（五指张开保持 1.5s），无论是否处于暂停态都生效
@@ -379,14 +380,19 @@ impl GestureProcessor {
             };
         }
 
-        // 4. 处理左键单击 / 双击 / 持续捏合拖拽状态机
-        self.handle_pinch_and_drag(stable, now, &mut actions);
+        // 4. 左键单击 / 双击 / 拖拽状态机直接响应带迟滞的 LeftPinch，避免防抖吃掉短促点击
+        let pinch_effective = if raw_gesture == GestureKind::LeftPinch {
+            GestureKind::LeftPinch
+        } else {
+            stable
+        };
+        self.handle_pinch_and_drag(pinch_effective, now, &mut actions);
         let dragging = matches!(self.pinch_state, PinchState::Dragging);
 
         // 预冻结判定：准备点击或短捏合期间锁定光标，避免拇指食指靠拢带偏光标
         let cursor_frozen = !dragging
             && (in_pre_pinch_zone
-                || stable == GestureKind::LeftPinch
+                || raw_gesture == GestureKind::LeftPinch
                 || stable == GestureKind::RightPinch);
 
         // 5. 动作分发：移动通道零帧延迟，离散动作走防抖后状态
@@ -475,13 +481,18 @@ impl GestureProcessor {
                     if cursor_frozen {
                         self.last_rel_anchor = None;
                     } else if raw_gesture == GestureKind::Move {
-                        self.emit_cursor_move(lm[INDEX_TIP].x, lm[INDEX_TIP].y, dt, &mut actions);
+                        // 用 0.7*指尖 + 0.3*末节关节作为稳定锚点，显著抑制指尖单点抖动
+                        let anchor_x = lm[INDEX_TIP].x * 0.7 + lm[INDEX_DIP].x * 0.3;
+                        let anchor_y = lm[INDEX_TIP].y * 0.7 + lm[INDEX_DIP].y * 0.3;
+                        self.emit_cursor_move(anchor_x, anchor_y, dt, &mut actions);
                     }
                 }
             }
         }
 
-        let display_gesture = if stable == GestureKind::None && raw_gesture == GestureKind::Move {
+        let display_gesture = if raw_gesture == GestureKind::LeftPinch {
+            GestureKind::LeftPinch
+        } else if stable == GestureKind::None && raw_gesture == GestureKind::Move {
             GestureKind::Move
         } else {
             stable
@@ -532,27 +543,21 @@ impl GestureProcessor {
             right_pinch_ratio < self.gesture_cfg.pinch_enter_ratio
         };
 
-        // 优先级 1：五指张开（安全暂停/恢复开关）
-        if thumb_ext
-            && index_ext
-            && middle_ext
-            && ring_ext
-            && pinky_ext
-            && !self.left_pinch_active
-            && !self.right_pinch_active
-        {
-            return GestureKind::OpenPalm;
-        }
-
-        // 优先级 2：拇指 + 食指捏合（左键单击/拖拽）
-        if self.left_pinch_active && (!self.right_pinch_active || left_pinch_ratio <= right_pinch_ratio)
+        // 优先级 1：拇指 + 食指捏合（最高优先级，避免 OK 手势伸直其余三指时被 OpenPalm 抢断！）
+        if self.left_pinch_active
+            && (!self.right_pinch_active || left_pinch_ratio <= right_pinch_ratio)
         {
             return GestureKind::LeftPinch;
         }
 
-        // 优先级 3：拇指 + 中指捏合（右键单击）
+        // 优先级 2：拇指 + 中指捏合（右键单击）
         if self.right_pinch_active {
             return GestureKind::RightPinch;
+        }
+
+        // 优先级 3：五指张开（安全暂停/恢复开关）
+        if thumb_ext && index_ext && middle_ext && ring_ext && pinky_ext {
+            return GestureKind::OpenPalm;
         }
 
         // 优先级 4：三指伸直（食指+中指+无名指伸直，小指弯曲）→ 左右挥动快捷手势
@@ -794,7 +799,8 @@ mod tests {
         lm[RING_PIP] = pt(0.54, 0.50);
         lm[PINKY_PIP] = pt(0.58, 0.54);
 
-        // 指尖
+        // 指尖与 DIP
+        lm[INDEX_DIP] = if index_ext { pt(0.46, 0.42) } else { pt(0.46, 0.56) };
         lm[INDEX_TIP] = if index_ext { pt(0.46, 0.34) } else { pt(0.46, 0.60) };
         lm[MIDDLE_TIP] = if middle_ext {
             if index_middle_close {
@@ -836,8 +842,8 @@ mod tests {
 
     #[test]
     fn test_one_euro_filter_smooths_jitter_and_tracks_step() {
-        // 归一化坐标系 [0, 1] 下的正确参数量级：beta = 25.0
-        let mut f = OneEuroFilter::new(1.5, 25.0, 1.0);
+        // 归一化坐标系 [0, 1] 下的黄金参数：静止极稳 (0.50Hz) + 快速跟手 (beta = 4.5)
+        let mut f = OneEuroFilter::new(0.50, 4.5, 1.0);
         let dt = 1.0 / 30.0;
 
         // 围绕 0.5 轻微抖动，输出波动应显著小于输入波动
@@ -849,14 +855,14 @@ mod tests {
                 max_dev = max_dev.max((out - 0.5).abs());
             }
         }
-        assert!(max_dev < 0.005, "期望抖动被明显抑制，实际偏差: {}", max_dev);
+        assert!(max_dev < 0.003, "期望抖动被明显抑制，实际偏差: {}", max_dev);
 
-        // 快速阶跃到 0.9，应在极短帧数内低延迟跟上
+        // 快速阶跃到 0.9，应在短帧数内跟上
         let mut out = 0.5;
-        for _ in 0..6 {
+        for _ in 0..10 {
             out = f.filter(0.9, dt);
         }
-        assert!(out > 0.85, "期望快速移动低延迟跟手，实际输出: {}", out);
+        assert!(out > 0.85, "期望快速移动跟手，实际输出: {}", out);
     }
 
     #[test]
@@ -932,12 +938,13 @@ mod tests {
 
         // 向右移动食指 -> 应产生正向 MoveRelative
         h1[INDEX_TIP].x += 0.05;
+        h1[INDEX_DIP].x += 0.05;
         let r_rel = proc.update(Some(&h1), t0 + Duration::from_millis(33));
         assert!(
             r_rel
                 .actions
                 .iter()
-                .any(|a| matches!(a, MouseAction::MoveRelative { dx, .. } if *dx > 0.05)),
+                .any(|a| matches!(a, MouseAction::MoveRelative { dx, .. } if *dx > 0.03)),
             "相对模式应输出加速后的正向位移"
         );
 

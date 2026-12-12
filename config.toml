@@ -27,26 +27,26 @@ mode = "absolute"
 display_scope = "primary"
 # 有效区映射（ROI Padding）：画面中央 60% 映射到全屏 100%
 roi_ratio = 0.60
-# 死区阈值（归一化坐标，小于该位移忽略）
-deadzone = 0.0015
+# 死区阈值（归一化坐标，小于该位移忽略，彻底抑制静止微抖）
+deadzone = 0.0045
 # 绝对模式灵敏度倍率
 sensitivity = 1.0
 # 相对触控板模式基础速度与非线性加速系数
 relative_speed = 2.4
 relative_accel = 1.5
-# One-Euro Filter 参数（归一化坐标系 [0, 1]）
-filter_min_cutoff = 1.5
-filter_beta = 25.0
+# One-Euro Filter 参数（归一化坐标系 [0, 1]：0.50 + 4.5 静止极稳、挥手跟手）
+filter_min_cutoff = 0.50
+filter_beta = 4.5
 filter_d_cutoff = 1.0
 
 [gesture]
-# 离散手势连续确认帧数（普通移动零帧延迟）
+# 离散手势连续确认帧数（普通移动与左键捏合均零帧延迟）
 debounce_frames = 2
-# 捏合判定迟滞阈值（相对掌心尺寸比例，enter < exit 防抖）
-pinch_enter_ratio = 0.35
-pinch_exit_ratio = 0.45
+# 捏合判定迟滞阈值（相对掌心尺寸比例，越大越容易触发点击）
+pinch_enter_ratio = 0.45
+pinch_exit_ratio = 0.58
 # 拇指+食指捏合超过此毫秒数转为按住拖拽，短于此值释放则触发左键单击
-drag_hold_ms = 220
+drag_hold_ms = 380
 # 两次左键单击间隔小于此毫秒数判定为双击
 double_click_ms = 420
 # 右键单击冷却时间（毫秒）

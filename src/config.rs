@@ -162,12 +162,12 @@ impl Default for CursorConfig {
             mode: CursorMode::Absolute,
             display_scope: DisplayScope::Primary,
             roi_ratio: 0.60,
-            deadzone: 0.0015,
+            deadzone: 0.0045,
             sensitivity: 1.0,
             relative_speed: 2.4,
             relative_accel: 1.5,
-            filter_min_cutoff: 1.5,
-            filter_beta: 25.0,
+            filter_min_cutoff: 0.50,
+            filter_beta: 4.5,
             filter_d_cutoff: 1.0,
         }
     }
@@ -196,9 +196,9 @@ impl Default for GestureConfig {
     fn default() -> Self {
         Self {
             debounce_frames: 2,
-            pinch_enter_ratio: 0.35,
-            pinch_exit_ratio: 0.45,
-            drag_hold_ms: 220,
+            pinch_enter_ratio: 0.45,
+            pinch_exit_ratio: 0.58,
+            drag_hold_ms: 380,
             double_click_ms: 420,
             right_click_cooldown_ms: 500,
             scroll_finger_gap_ratio: 0.42,
